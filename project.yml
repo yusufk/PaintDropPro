@@ -1,0 +1,44 @@
+name: PaintDropPro
+options:
+  bundleIdPrefix: za.co.kaka
+  deploymentTarget:
+    macOS: "14.0"
+  createIntermediateGroups: true
+
+packages:
+  PaintDropPackages:
+    path: .
+
+targets:
+  PaintDropPro:
+    type: application
+    platform: macOS
+    sources:
+      - path: App
+    dependencies:
+      - package: PaintDropPackages
+        product: PaintDropCore
+      - package: PaintDropPackages
+        product: PaintDropRender
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: za.co.kaka.paintdroppro
+        GENERATE_INFOPLIST_FILE: YES
+        INFOPLIST_KEY_CFBundleDisplayName: PaintDrop Pro
+        INFOPLIST_KEY_LSApplicationCategoryType: public.app-category.graphics-design
+        INFOPLIST_KEY_NSHumanReadableCopyright: "Copyright © 2026 Yusuf Kaka. MIT Licence."
+        INFOPLIST_KEY_NSPrincipalClass: NSApplication
+        SWIFT_VERSION: "6.0"
+        CODE_SIGN_IDENTITY: "-"
+        CODE_SIGNING_REQUIRED: NO
+        MARKETING_VERSION: "0.0.1"
+        CURRENT_PROJECT_VERSION: "1"
+        ARCHS: "x86_64 arm64"
+        ONLY_ACTIVE_ARCH: NO
+schemes:
+  PaintDropPro:
+    build:
+      targets:
+        PaintDropPro: all
+    run:
+      config: Debug

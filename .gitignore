@@ -1,6 +1,9 @@
 .DS_Store
 .build/
+.swiftpm/
+build/
 DerivedData/
+PaintDropPro.xcodeproj/
 *.xcuserstate
 xcuserdata/
 *.dmg
