@@ -9,22 +9,46 @@ final class CanvasView: MTKView, MTKViewDelegate {
     var document: Document
     let tilePool: TileTexturePool
     let compositor: TileCompositor
+    let brushEngine: BrushEngine
+    let history: History
+    var activeLayerID: UUID
+    var brushSettings = BrushSettings(
+        diameter: 48,
+        hardness: 0.75,
+        spacing: 0.2,
+        color: ColorRGBA(r: 0.88, g: 0.18, b: 0.22, a: 1.0),
+        opacity: 0.9
+    )
+
     var viewport: ViewportTransform
     private var hasFittedInitialViewport = false
 
     private var isSpacePressed = false
     private var isPanning = false
     private var lastDragLocation: NSPoint = .zero
+    private var activeStroke: BrushEngine.StrokeSession?
 
     var onViewportChanged: ((ViewportTransform) -> Void)?
 
-    init(frame: NSRect, document: Document, tilePool: TileTexturePool) throws {
+    init(
+        frame: NSRect,
+        document: Document,
+        activeLayerID: UUID,
+        tilePool: TileTexturePool,
+        history: History
+    ) throws {
         self.document = document
+        self.activeLayerID = activeLayerID
         self.tilePool = tilePool
+        self.history = history
         self.compositor = try TileCompositor(
             device: tilePool.device,
             commandQueue: tilePool.commandQueue,
             colorPixelFormat: .bgra8Unorm
+        )
+        self.brushEngine = try BrushEngine(
+            device: tilePool.device,
+            commandQueue: tilePool.commandQueue
         )
         self.viewport = ViewportTransform(
             documentSize: document.size,
@@ -46,7 +70,29 @@ final class CanvasView: MTKView, MTKViewDelegate {
 
     override var acceptsFirstResponder: Bool { true }
 
-    // MARK: - View actions (menu & keyboard shortcuts)
+    // MARK: - Actions
+
+    @objc func performUndo(_ sender: Any?) {
+        do {
+            if try history.undo(on: &document, store: tilePool) {
+                compositor.invalidateAll()
+                needsDisplay = true
+            }
+        } catch {
+            NSLog("Undo failed: \(error)")
+        }
+    }
+
+    @objc func performRedo(_ sender: Any?) {
+        do {
+            if try history.redo(on: &document, store: tilePool) {
+                compositor.invalidateAll()
+                needsDisplay = true
+            }
+        } catch {
+            NSLog("Redo failed: \(error)")
+        }
+    }
 
     @objc func fitToWindow(_ sender: Any?) {
         viewport.fitToViewport(padding: 48)
@@ -129,7 +175,24 @@ final class CanvasView: MTKView, MTKViewDelegate {
             NSCursor.closedHand.push()
             return
         }
-        super.mouseDown(with: event)
+
+        let docPt = documentPoint(from: event)
+        do {
+            let (session, dirty) = try brushEngine.beginStroke(
+                at: docPt,
+                layerID: activeLayerID,
+                settings: brushSettings,
+                document: &document,
+                pool: tilePool
+            )
+            activeStroke = session
+            if !dirty.isEmpty {
+                compositor.invalidate(coords: dirty)
+                needsDisplay = true
+            }
+        } catch {
+            NSLog("Brush beginStroke failed: \(error)")
+        }
     }
 
     override func mouseDragged(with event: NSEvent) {
@@ -143,7 +206,24 @@ final class CanvasView: MTKView, MTKViewDelegate {
             notifyViewportChanged()
             return
         }
-        super.mouseDragged(with: event)
+
+        if let session = activeStroke {
+            let docPt = documentPoint(from: event)
+            do {
+                let dirty = try brushEngine.continueStroke(
+                    session: session,
+                    to: docPt,
+                    document: &document,
+                    pool: tilePool
+                )
+                if !dirty.isEmpty {
+                    compositor.invalidate(coords: dirty)
+                    needsDisplay = true
+                }
+            } catch {
+                NSLog("Brush continueStroke failed: \(error)")
+            }
+        }
     }
 
     override func mouseUp(with event: NSEvent) {
@@ -152,7 +232,12 @@ final class CanvasView: MTKView, MTKViewDelegate {
             NSCursor.pop()
             return
         }
-        super.mouseUp(with: event)
+
+        if let session = activeStroke {
+            activeStroke = nil
+            let cmd = brushEngine.endStroke(session: session)
+            history.recordApplied(cmd, store: tilePool)
+        }
     }
 
     // MARK: - MTKViewDelegate
@@ -197,7 +282,6 @@ final class CanvasView: MTKView, MTKViewDelegate {
     func backingPoint(from event: NSEvent) -> SIMD2<Float> {
         let local = convert(event.locationInWindow, from: nil)
         let scale = Float(window?.backingScaleFactor ?? 1.0)
-        // AppKit origin is bottom-left; Metal canvas origin is top-left
         let x = Float(local.x) * scale
         let y = Float(bounds.height - local.y) * scale
         return SIMD2<Float>(x, y)

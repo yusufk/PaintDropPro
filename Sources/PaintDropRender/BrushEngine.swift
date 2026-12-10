@@ -1,0 +1,319 @@
+import Foundation
+import Metal
+import PaintDropCore
+import simd
+
+/// GPU instanced-quad brush engine that stamps round dabs into sparse rgba16Float tiles.
+public final class BrushEngine: @unchecked Sendable {
+    public let device: MTLDevice
+    public let commandQueue: MTLCommandQueue
+    private let dabPipeline: MTLRenderPipelineState
+
+    private struct DabInstance {
+        var centerDoc: SIMD2<Float>
+        var radius: Float
+        var hardness: Float
+        var colorPremult: SIMD4<Float>
+    }
+
+    private struct TileOriginUniform {
+        var tileOriginDoc: SIMD2<Float>
+        var tileSize: Float
+        var _pad: Float = 0
+    }
+
+    public final class StrokeSession {
+        public let layerID: UUID
+        public let settings: BrushSettings
+        public let origin: Origin
+
+        fileprivate var lastPoint: SIMD2<Float>?
+        fileprivate var residualDistance: Float = 0
+        fileprivate var recordedDabs: [CommandRecord.BrushDabRecord] = []
+        fileprivate var beforeTiles: [TileCoord: TileID?] = [:]
+        fileprivate var afterTiles: [TileCoord: TileID] = [:]
+
+        fileprivate init(layerID: UUID, settings: BrushSettings, origin: Origin) {
+            self.layerID = layerID
+            self.settings = settings
+            self.origin = origin
+        }
+    }
+
+    private static let shaderSource = """
+    #include <metal_stdlib>
+    using namespace metal;
+
+    struct DabInstance {
+        float2 centerDoc;
+        float radius;
+        float hardness;
+        float4 colorPremult;
+    };
+
+    struct TileOriginUniform {
+        float2 tileOriginDoc;
+        float tileSize;
+        float _pad;
+    };
+
+    struct DabVertexOut {
+        float4 position [[position]];
+        float2 localNorm;     // -1 .. +1 inside dab quad
+        float hardness;
+        float4 colorPremult;
+    };
+
+    constant float2 kUnitQuad[4] = {
+        float2(-1.0, -1.0),
+        float2( 1.0, -1.0),
+        float2(-1.0,  1.0),
+        float2( 1.0,  1.0)
+    };
+
+    vertex DabVertexOut brushDabVertex(
+        uint vid [[vertex_id]],
+        uint iid [[instance_id]],
+        constant DabInstance* dabs [[buffer(0)]],
+        constant TileOriginUniform& tile [[buffer(1)]]
+    ) {
+        DabInstance dab = dabs[iid];
+        float2 corner = kUnitQuad[vid];
+        float2 docPos = dab.centerDoc + corner * dab.radius;
+        float2 tilePos = docPos - tile.tileOriginDoc;
+        float2 ndc = (tilePos / tile.tileSize) * 2.0 - 1.0;
+        ndc.y = -ndc.y;
+
+        DabVertexOut out;
+        out.position = float4(ndc, 0.0, 1.0);
+        out.localNorm = corner;
+        out.hardness = dab.hardness;
+        out.colorPremult = dab.colorPremult;
+        return out;
+    }
+
+    fragment float4 brushDabFragment(DabVertexOut in [[stage_in]]) {
+        float dist = length(in.localNorm);
+        if (dist >= 1.0) {
+            discard_fragment();
+        }
+        float h = clamp(in.hardness, 0.0, 0.999);
+        float falloff = 1.0 - smoothstep(h, 1.0, dist);
+        return in.colorPremult * falloff;
+    }
+    """
+
+    public init(device: MTLDevice, commandQueue: MTLCommandQueue) throws {
+        self.device = device
+        self.commandQueue = commandQueue
+
+        let library: MTLLibrary
+        do {
+            library = try device.makeLibrary(source: Self.shaderSource, options: nil)
+        } catch {
+            throw MetalRenderError.shaderLibraryFailed(String(describing: error))
+        }
+
+        guard let vert = library.makeFunction(name: "brushDabVertex"),
+              let frag = library.makeFunction(name: "brushDabFragment") else {
+            throw MetalRenderError.shaderLibraryFailed("Missing brush shader functions")
+        }
+
+        let desc = MTLRenderPipelineDescriptor()
+        desc.vertexFunction = vert
+        desc.fragmentFunction = frag
+        let att = desc.colorAttachments[0]!
+        att.pixelFormat = .rgba16Float
+        att.isBlendingEnabled = true
+        att.sourceRGBBlendFactor = .one
+        att.destinationRGBBlendFactor = .oneMinusSourceAlpha
+        att.sourceAlphaBlendFactor = .one
+        att.destinationAlphaBlendFactor = .oneMinusSourceAlpha
+
+        self.dabPipeline = try device.makeRenderPipelineState(descriptor: desc)
+    }
+
+    public func beginStroke(
+        at docPoint: SIMD2<Float>,
+        layerID: UUID,
+        settings: BrushSettings,
+        document: inout Document,
+        pool: TileTexturePool,
+        origin: Origin = .user,
+        waitForGPU: Bool = false
+    ) throws -> (session: StrokeSession, dirtyCoords: [TileCoord]) {
+        let session = StrokeSession(layerID: layerID, settings: settings, origin: origin)
+        session.lastPoint = docPoint
+        let dirty = try stampDabs(
+            [docPoint],
+            session: session,
+            document: &document,
+            pool: pool,
+            waitForGPU: waitForGPU
+        )
+        return (session, dirty)
+    }
+
+    public func continueStroke(
+        session: StrokeSession,
+        to docPoint: SIMD2<Float>,
+        document: inout Document,
+        pool: TileTexturePool,
+        waitForGPU: Bool = false
+    ) throws -> [TileCoord] {
+        guard let prev = session.lastPoint else {
+            session.lastPoint = docPoint
+            return try stampDabs([docPoint], session: session, document: &document, pool: pool, waitForGPU: waitForGPU)
+        }
+
+        let delta = docPoint - prev
+        let dist = length(delta)
+        let step = max(1.0, session.settings.diameter * session.settings.spacing)
+
+        guard dist > 0.0001 else { return [] }
+
+        let dir = delta / dist
+        var dabsToStamp: [SIMD2<Float>] = []
+        var traveled = step - session.residualDistance
+        while traveled <= dist {
+            dabsToStamp.append(prev + dir * traveled)
+            traveled += step
+        }
+        session.residualDistance = dist - (traveled - step)
+        session.lastPoint = docPoint
+
+        guard !dabsToStamp.isEmpty else { return [] }
+        return try stampDabs(
+            dabsToStamp,
+            session: session,
+            document: &document,
+            pool: pool,
+            waitForGPU: waitForGPU
+        )
+    }
+
+    public func endStroke(session: StrokeSession) -> StrokeCommand {
+        StrokeCommand(
+            layerID: session.layerID,
+            settings: session.settings,
+            dabs: session.recordedDabs,
+            beforeTiles: session.beforeTiles,
+            afterTiles: session.afterTiles,
+            origin: session.origin
+        )
+    }
+
+    // MARK: - Private
+
+    private func stampDabs(
+        _ points: [SIMD2<Float>],
+        session: StrokeSession,
+        document: inout Document,
+        pool: TileTexturePool,
+        waitForGPU: Bool
+    ) throws -> [TileCoord] {
+        guard !points.isEmpty else { return [] }
+
+        let radius = max(0.5, session.settings.diameter * 0.5)
+        let ts = Float(TileConstants.tileSize)
+        let maxCol = document.size.tileColumns - 1
+        let maxRow = document.size.tileRows - 1
+
+        // Map each affected tile coordinate to the dabs overlapping it
+        var dabsByTile: [TileCoord: [DabInstance]] = [:]
+        let effectiveAlpha = max(0, min(1, session.settings.color.a * session.settings.opacity))
+        let colorPremult = SIMD4<Float>(
+            session.settings.color.r * effectiveAlpha,
+            session.settings.color.g * effectiveAlpha,
+            session.settings.color.b * effectiveAlpha,
+            effectiveAlpha
+        )
+
+        for pt in points {
+            session.recordedDabs.append(CommandRecord.BrushDabRecord(x: pt.x, y: pt.y))
+            let minX = max(0, Int(floor((pt.x - radius) / ts)))
+            let maxX = min(maxCol, Int(floor((pt.x + radius) / ts)))
+            let minY = max(0, Int(floor((pt.y - radius) / ts)))
+            let maxY = min(maxRow, Int(floor((pt.y + radius) / ts)))
+            guard minX <= maxX && minY <= maxY else { continue }
+
+            let instance = DabInstance(
+                centerDoc: pt,
+                radius: radius,
+                hardness: session.settings.hardness,
+                colorPremult: colorPremult
+            )
+            for ty in minY...maxY {
+                for tx in minX...maxX {
+                    dabsByTile[TileCoord(x: tx, y: ty), default: []].append(instance)
+                }
+            }
+        }
+
+        guard !dabsByTile.isEmpty else { return [] }
+
+        // Ensure writable copy-on-write tiles exist in the target layer
+        var targetTextures: [(TileCoord, MTLTexture, [DabInstance])] = []
+        targetTextures.reserveCapacity(dabsByTile.count)
+
+        try document.layers.updateLayer(id: session.layerID) { layer in
+            guard case .raster(var tileStore) = layer.kind else { return }
+            for (coord, instances) in dabsByTile {
+                let writableID: TileID
+                if let alreadyCloned = session.afterTiles[coord] {
+                    writableID = alreadyCloned
+                } else if let existingID = tileStore[coord] {
+                    // First touch of an existing tile: save original in beforeTiles, clone for editing
+                    session.beforeTiles[coord] = existingID
+                    let clonedID = pool.cloneTile(existingID) ?? pool.allocateEmptyTile()
+                    session.afterTiles[coord] = clonedID
+                    tileStore[coord] = clonedID
+                    writableID = clonedID
+                } else {
+                    // First touch of an unallocated tile: record nil in beforeTiles, allocate empty
+                    session.beforeTiles[coord] = nil as TileID?
+                    let newID = pool.allocateEmptyTile()
+                    session.afterTiles[coord] = newID
+                    tileStore[coord] = newID
+                    writableID = newID
+                }
+
+                if let tex = pool.texture(for: writableID) {
+                    targetTextures.append((coord, tex, instances))
+                }
+            }
+            layer.kind = .raster(tileStore)
+        }
+
+        guard let cmdBuf = commandQueue.makeCommandBuffer() else { return [] }
+
+        for (coord, tex, instances) in targetTextures {
+            let pass = MTLRenderPassDescriptor()
+            pass.colorAttachments[0].texture = tex
+            pass.colorAttachments[0].loadAction = .load
+            pass.colorAttachments[0].storeAction = .store
+
+            guard let enc = cmdBuf.makeRenderCommandEncoder(descriptor: pass) else { continue }
+            enc.setRenderPipelineState(dabPipeline)
+
+            var tileUniform = TileOriginUniform(
+                tileOriginDoc: SIMD2<Float>(Float(coord.x) * ts, Float(coord.y) * ts),
+                tileSize: ts
+            )
+            instances.withUnsafeBytes { rawBuf in
+                guard let base = rawBuf.baseAddress else { return }
+                enc.setVertexBytes(base, length: rawBuf.count, index: 0)
+            }
+            enc.setVertexBytes(&tileUniform, length: MemoryLayout<TileOriginUniform>.stride, index: 1)
+            enc.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4, instanceCount: instances.count)
+            enc.endEncoding()
+        }
+
+        cmdBuf.commit()
+        if waitForGPU {
+            cmdBuf.waitUntilCompleted()
+        }
+
+        return Array(dabsByTile.keys)
+    }
+}

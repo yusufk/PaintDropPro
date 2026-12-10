@@ -20,6 +20,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         do {
             let pool = try TileTexturePool()
+            let history = History()
             let size = PixelSize(width: 3840, height: 2160)
             let bg = Layer(
                 name: "Background",
@@ -40,7 +41,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 size: size,
                 layers: LayerTree(nodes: [.layer(bg), .layer(mid), .layer(top)])
             )
-            let canvas = try CanvasView(frame: window.contentLayoutRect, document: doc, tilePool: pool)
+            let canvas = try CanvasView(
+                frame: window.contentLayoutRect,
+                document: doc,
+                activeLayerID: top.id,
+                tilePool: pool,
+                history: history
+            )
             canvas.autoresizingMask = [.width, .height]
             canvas.onViewportChanged = { [weak window] vp in
                 let pct = Int(round(vp.zoom * 100))
@@ -77,6 +84,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             keyEquivalent: "q"
         )
         appMenuItem.submenu = appMenu
+
+        // Edit menu (Cmd+Z, Shift+Cmd+Z)
+        let editMenuItem = NSMenuItem()
+        mainMenu.addItem(editMenuItem)
+        let editMenu = NSMenu(title: "Edit")
+        editMenu.addItem(
+            withTitle: "Undo",
+            action: #selector(CanvasView.performUndo(_:)),
+            keyEquivalent: "z"
+        )
+        let redoItem = NSMenuItem(
+            title: "Redo",
+            action: #selector(CanvasView.performRedo(_:)),
+            keyEquivalent: "Z"
+        )
+        redoItem.keyEquivalentModifierMask = [.command, .shift]
+        editMenu.addItem(redoItem)
+        editMenuItem.submenu = editMenu
 
         // View menu (Cmd+0, Cmd+1, Cmd++, Cmd+-)
         let viewMenuItem = NSMenuItem()
