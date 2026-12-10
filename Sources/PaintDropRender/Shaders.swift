@@ -35,8 +35,20 @@ enum PaintDropShaders {
     }
 
     inline float3 blendChannel(float3 dst, float3 src, uint mode) {
-        // 0: normal
-        return src;
+        switch (mode) {
+            case 1: // multiply
+                return dst * src;
+            case 2: // screen
+                return 1.0 - (1.0 - dst) * (1.0 - src);
+            case 3: // overlay
+            {
+                float3 low = 2.0 * dst * src;
+                float3 high = 1.0 - 2.0 * (1.0 - dst) * (1.0 - src);
+                return select(high, low, dst < 0.5);
+            }
+            default: // 0: normal
+                return src;
+        }
     }
 
     kernel void clearTileKernel(
