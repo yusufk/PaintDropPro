@@ -255,6 +255,26 @@ public final class TileCompositor: @unchecked Sendable {
         encoder.endEncoding()
     }
 
+    public func readCachedTileData(at coord: TileCoord) -> Data? {
+        guard let tex = cachedTiles[coord] else { return nil }
+        if storageMode == .managed,
+           let cmdBuf = commandQueue.makeCommandBuffer(),
+           let blit = cmdBuf.makeBlitCommandEncoder() {
+            blit.synchronize(resource: tex)
+            blit.endEncoding()
+            cmdBuf.commit()
+            cmdBuf.waitUntilCompleted()
+        }
+        var data = Data(count: TileConstants.bytesPerTile)
+        let bytesPerRow = TileConstants.tileSize * TileConstants.bytesPerPixel
+        let region = MTLRegionMake2D(0, 0, TileConstants.tileSize, TileConstants.tileSize)
+        data.withUnsafeMutableBytes { rawBuffer in
+            guard let base = rawBuffer.baseAddress else { return }
+            tex.getBytes(base, bytesPerRow: bytesPerRow, from: region, mipmapLevel: 0)
+        }
+        return data
+    }
+
     public func readCachedTilePixel(at coord: TileCoord, x: Int, y: Int) -> ColorRGBA? {
         guard let tex = cachedTiles[coord] else { return nil }
         if storageMode == .managed,

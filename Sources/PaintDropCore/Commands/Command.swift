@@ -60,6 +60,8 @@ public struct CommandRecord: Hashable, Codable, Sendable {
             spacing: Float,
             dabs: [BrushDabRecord]
         )
+        case rasterPatch(layerID: UUID, actionName: String)
+        case transformDocument(actionName: String, newSize: PixelSize)
     }
 }
 

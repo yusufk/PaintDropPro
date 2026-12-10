@@ -6,19 +6,22 @@ public struct BrushSettings: Hashable, Codable, Sendable {
     public var spacing: Float
     public var color: ColorRGBA
     public var opacity: Float
+    public var isEraser: Bool
 
     public init(
         diameter: Float = 32.0,
         hardness: Float = 0.8,
         spacing: Float = 0.25,
         color: ColorRGBA = .black,
-        opacity: Float = 1.0
+        opacity: Float = 1.0,
+        isEraser: Bool = false
     ) {
         self.diameter = max(1.0, diameter)
         self.hardness = max(0.0, min(1.0, hardness))
         self.spacing = max(0.05, min(2.0, spacing))
         self.color = color
         self.opacity = max(0.0, min(1.0, opacity))
+        self.isEraser = isEraser
     }
 }
 

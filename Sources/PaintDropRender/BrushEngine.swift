@@ -8,6 +8,7 @@ public final class BrushEngine: @unchecked Sendable {
     public let device: MTLDevice
     public let commandQueue: MTLCommandQueue
     private let dabPipeline: MTLRenderPipelineState
+    private let erasePipeline: MTLRenderPipelineState
 
     private struct DabInstance {
         var centerDoc: SIMD2<Float>
@@ -131,6 +132,19 @@ public final class BrushEngine: @unchecked Sendable {
         att.destinationAlphaBlendFactor = .oneMinusSourceAlpha
 
         self.dabPipeline = try device.makeRenderPipelineState(descriptor: desc)
+
+        let eraseDesc = MTLRenderPipelineDescriptor()
+        eraseDesc.vertexFunction = vert
+        eraseDesc.fragmentFunction = frag
+        let eraseAtt = eraseDesc.colorAttachments[0]!
+        eraseAtt.pixelFormat = .rgba16Float
+        eraseAtt.isBlendingEnabled = true
+        // Destination-out: dst * (1 - src.a) cleanly erases premultiplied RGBA
+        eraseAtt.sourceRGBBlendFactor = .zero
+        eraseAtt.destinationRGBBlendFactor = .oneMinusSourceAlpha
+        eraseAtt.sourceAlphaBlendFactor = .zero
+        eraseAtt.destinationAlphaBlendFactor = .oneMinusSourceAlpha
+        self.erasePipeline = try device.makeRenderPipelineState(descriptor: eraseDesc)
     }
 
     public func beginStroke(
@@ -221,7 +235,9 @@ public final class BrushEngine: @unchecked Sendable {
 
         // Map each affected tile coordinate to the dabs overlapping it
         var dabsByTile: [TileCoord: [DabInstance]] = [:]
-        let effectiveAlpha = max(0, min(1, session.settings.color.a * session.settings.opacity))
+        let effectiveAlpha = session.settings.isEraser
+            ? max(0, min(1, session.settings.opacity))
+            : max(0, min(1, session.settings.color.a * session.settings.opacity))
         let colorPremult = SIMD4<Float>(
             session.settings.color.r * effectiveAlpha,
             session.settings.color.g * effectiveAlpha,
@@ -269,6 +285,9 @@ public final class BrushEngine: @unchecked Sendable {
                     session.afterTiles[coord] = clonedID
                     tileStore[coord] = clonedID
                     writableID = clonedID
+                } else if session.settings.isEraser {
+                    // Erasing an unallocated (already transparent) tile is a no-op
+                    continue
                 } else {
                     // First touch of an unallocated tile: record nil in beforeTiles, allocate empty
                     session.beforeTiles[coord] = nil as TileID?
@@ -287,6 +306,8 @@ public final class BrushEngine: @unchecked Sendable {
 
         guard let cmdBuf = commandQueue.makeCommandBuffer() else { return [] }
 
+        let activePipeline = session.settings.isEraser ? erasePipeline : dabPipeline
+
         for (coord, tex, instances) in targetTextures {
             let pass = MTLRenderPassDescriptor()
             pass.colorAttachments[0].texture = tex
@@ -294,7 +315,7 @@ public final class BrushEngine: @unchecked Sendable {
             pass.colorAttachments[0].storeAction = .store
 
             guard let enc = cmdBuf.makeRenderCommandEncoder(descriptor: pass) else { continue }
-            enc.setRenderPipelineState(dabPipeline)
+            enc.setRenderPipelineState(activePipeline)
 
             var tileUniform = TileOriginUniform(
                 tileOriginDoc: SIMD2<Float>(Float(coord.x) * ts, Float(coord.y) * ts),

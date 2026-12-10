@@ -46,6 +46,37 @@ enum PaintDropShaders {
                 float3 high = 1.0 - 2.0 * (1.0 - dst) * (1.0 - src);
                 return select(high, low, dst < 0.5);
             }
+            case 4: // darken
+                return min(dst, src);
+            case 5: // lighten
+                return max(dst, src);
+            case 6: // colorDodge
+            {
+                float3 safe = max(1.0 - src, float3(1e-5));
+                return select(min(float3(1.0), dst / safe), float3(0.0), dst <= 0.0);
+            }
+            case 7: // colorBurn
+            {
+                float3 safe = max(src, float3(1e-5));
+                return select(1.0 - min(float3(1.0), (1.0 - dst) / safe), float3(1.0), dst >= 1.0);
+            }
+            case 8: // hardLight
+            {
+                float3 low = 2.0 * dst * src;
+                float3 high = 1.0 - 2.0 * (1.0 - dst) * (1.0 - src);
+                return select(high, low, src < 0.5);
+            }
+            case 9: // softLight (W3C formula)
+            {
+                float3 d = select(sqrt(max(dst, float3(0.0))), ((16.0 * dst - 12.0) * dst + 4.0) * dst, dst <= 0.25);
+                float3 low = dst - (1.0 - 2.0 * src) * dst * (1.0 - dst);
+                float3 high = dst + (2.0 * src - 1.0) * (d - dst);
+                return select(high, low, src <= 0.5);
+            }
+            case 10: // difference
+                return abs(dst - src);
+            case 11: // exclusion
+                return dst + src - 2.0 * dst * src;
             default: // 0: normal
                 return src;
         }
