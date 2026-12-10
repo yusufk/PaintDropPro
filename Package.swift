@@ -17,9 +17,15 @@ let package = Package(
             targets: ["PaintDropRender"]
         ),
     ],
+    dependencies: [
+        .package(url: "https://github.com/weichsel/ZIPFoundation.git", from: "0.9.19"),
+    ],
     targets: [
         .target(
-            name: "PaintDropCore"
+            name: "PaintDropCore",
+            dependencies: [
+                .product(name: "ZIPFoundation", package: "ZIPFoundation"),
+            ]
         ),
         .target(
             name: "PaintDropRender",
