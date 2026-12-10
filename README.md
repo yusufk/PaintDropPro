@@ -10,5 +10,8 @@ Status: planning. See [docs/SPEC.md](docs/SPEC.md).
 - Distributed through Homebrew cask.
 - Local-first. Images never leave the Mac unless you choose a cloud AI provider.
 
+## Licence
+MIT. See [LICENSE](LICENSE).
+
 ## Not affiliated
 "Paint Shop Pro" is a trademark of Corel. PaintDrop Pro is an independent project and uses no Corel code or artwork.

@@ -11,7 +11,10 @@ Created 2026-12-10. Status: draft for review.
 | 4 | Name: PaintDrop Pro | Check the name for clashes before the first public release. |
 | 5 | AI companion from the first milestone | See section 4. |
 
-Open: licence (GPL-3.0 like ZoomacIt, or MIT), notarisation (Developer ID account, or `xattr -cr` postflight as ZoomacIt does).
+| 6 | Licence: MIT | Dependencies must stay MIT-compatible. libvips (LGPL) is fine as a dynamically linked library or subprocess. Avoid GPL code. |
+| 7 | No Developer ID or notarisation for now | The cask postflight runs `xattr -cr` as ZoomacIt does. Revisit before any paid or App Store distribution. |
+
+Open: none at present.
 
 ## 2. Screen layout (the thing worth keeping)
 - Menu bar, then a standard toolbar.
@@ -59,7 +62,7 @@ M3 is early on purpose: the companion shapes the command architecture, so it is 
 ## 6. Risks
 - Writing a tiled layer engine is the largest cost. Mitigation: M0 spike before anything else.
 - Name and trademark: "Paint Shop Pro" is Corel's. PaintDrop Pro must not reuse their icons, screenshots or strings.
-- Unsigned apps trigger Gatekeeper warnings. Decide on notarisation before M6.
+- Unsigned apps trigger Gatekeeper warnings. The cask strips quarantine for now. Revisit if distribution widens.
 - Intel Macs are ending. Keep the engine independent of Apple Silicon features.
 
 ## 7. References
