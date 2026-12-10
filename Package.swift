@@ -16,6 +16,10 @@ let package = Package(
             name: "PaintDropRender",
             targets: ["PaintDropRender"]
         ),
+        .executable(
+            name: "bench",
+            targets: ["PaintDropBench"]
+        ),
     ],
     dependencies: [
         .package(url: "https://github.com/weichsel/ZIPFoundation.git", from: "0.9.19"),
@@ -30,6 +34,10 @@ let package = Package(
         .target(
             name: "PaintDropRender",
             dependencies: ["PaintDropCore"]
+        ),
+        .executableTarget(
+            name: "PaintDropBench",
+            dependencies: ["PaintDropCore", "PaintDropRender"]
         ),
         .testTarget(
             name: "PaintDropCoreTests",
