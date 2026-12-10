@@ -42,7 +42,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             )
             let canvas = try CanvasView(frame: window.contentLayoutRect, document: doc, tilePool: pool)
             canvas.autoresizingMask = [.width, .height]
+            canvas.onViewportChanged = { [weak window] vp in
+                let pct = Int(round(vp.zoom * 100))
+                window?.title = "PaintDrop Pro (M0 Spike) - \(pct)%"
+            }
             window.contentView = canvas
+            window.makeFirstResponder(canvas)
             self.canvasView = canvas
         } catch {
             NSLog("Failed to initialize Metal canvas: \(error)")
@@ -62,6 +67,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func setupMenus() {
         let mainMenu = NSMenu()
 
+        // App menu
         let appMenuItem = NSMenuItem()
         mainMenu.addItem(appMenuItem)
         let appMenu = NSMenu()
@@ -71,6 +77,41 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             keyEquivalent: "q"
         )
         appMenuItem.submenu = appMenu
+
+        // View menu (Cmd+0, Cmd+1, Cmd++, Cmd+-)
+        let viewMenuItem = NSMenuItem()
+        mainMenu.addItem(viewMenuItem)
+        let viewMenu = NSMenu(title: "View")
+        viewMenu.addItem(
+            withTitle: "Fit to Window",
+            action: #selector(CanvasView.fitToWindow(_:)),
+            keyEquivalent: "0"
+        )
+        viewMenu.addItem(
+            withTitle: "Actual Pixels",
+            action: #selector(CanvasView.actualPixels(_:)),
+            keyEquivalent: "1"
+        )
+        viewMenu.addItem(NSMenuItem.separator())
+        viewMenu.addItem(
+            withTitle: "Zoom In",
+            action: #selector(CanvasView.zoomIn(_:)),
+            keyEquivalent: "+"
+        )
+        let zoomInEq = NSMenuItem(
+            title: "Zoom In",
+            action: #selector(CanvasView.zoomIn(_:)),
+            keyEquivalent: "="
+        )
+        zoomInEq.isAlternate = true
+        zoomInEq.keyEquivalentModifierMask = [.command]
+        viewMenu.addItem(zoomInEq)
+        viewMenu.addItem(
+            withTitle: "Zoom Out",
+            action: #selector(CanvasView.zoomOut(_:)),
+            keyEquivalent: "-"
+        )
+        viewMenuItem.submenu = viewMenu
 
         NSApp.mainMenu = mainMenu
     }

@@ -12,6 +12,12 @@ final class CanvasView: MTKView, MTKViewDelegate {
     var viewport: ViewportTransform
     private var hasFittedInitialViewport = false
 
+    private var isSpacePressed = false
+    private var isPanning = false
+    private var lastDragLocation: NSPoint = .zero
+
+    var onViewportChanged: ((ViewportTransform) -> Void)?
+
     init(frame: NSRect, document: Document, tilePool: TileTexturePool) throws {
         self.document = document
         self.tilePool = tilePool
@@ -37,6 +43,119 @@ final class CanvasView: MTKView, MTKViewDelegate {
     required init(coder: NSCoder) {
         fatalError("init(coder:) has not been implemented")
     }
+
+    override var acceptsFirstResponder: Bool { true }
+
+    // MARK: - View actions (menu & keyboard shortcuts)
+
+    @objc func fitToWindow(_ sender: Any?) {
+        viewport.fitToViewport(padding: 48)
+        notifyViewportChanged()
+    }
+
+    @objc func actualPixels(_ sender: Any?) {
+        viewport.setActualPixels()
+        notifyViewportChanged()
+    }
+
+    @objc func zoomIn(_ sender: Any?) {
+        let center = viewport.viewportSize * 0.5
+        viewport.zoom(by: 1.25, around: center)
+        notifyViewportChanged()
+    }
+
+    @objc func zoomOut(_ sender: Any?) {
+        let center = viewport.viewportSize * 0.5
+        viewport.zoom(by: 1.0 / 1.25, around: center)
+        notifyViewportChanged()
+    }
+
+    // MARK: - Input handling
+
+    override func magnify(with event: NSEvent) {
+        let point = backingPoint(from: event)
+        let factor = Float(max(0.1, 1.0 + event.magnification))
+        viewport.zoom(by: factor, around: point)
+        notifyViewportChanged()
+    }
+
+    override func scrollWheel(with event: NSEvent) {
+        let scale = Float(window?.backingScaleFactor ?? 1.0)
+        if event.modifierFlags.contains(.option) {
+            let point = backingPoint(from: event)
+            let delta = Float(event.scrollingDeltaY)
+            let factor = exp(delta * 0.01)
+            viewport.zoom(by: factor, around: point)
+        } else {
+            let multiplier: Float = event.hasPreciseScrollingDeltas ? scale : (scale * 12.0)
+            let dx = Float(event.scrollingDeltaX) * multiplier
+            let dy = Float(event.scrollingDeltaY) * multiplier
+            viewport.translate(by: SIMD2<Float>(dx, dy))
+        }
+        notifyViewportChanged()
+    }
+
+    override func keyDown(with event: NSEvent) {
+        if event.keyCode == 49 { // Space
+            if !isSpacePressed {
+                isSpacePressed = true
+                NSCursor.openHand.push()
+            }
+            return
+        }
+        super.keyDown(with: event)
+    }
+
+    override func keyUp(with event: NSEvent) {
+        if event.keyCode == 49 { // Space
+            if isSpacePressed {
+                isSpacePressed = false
+                if isPanning {
+                    isPanning = false
+                    NSCursor.pop()
+                }
+                NSCursor.pop()
+            }
+            return
+        }
+        super.keyUp(with: event)
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        window?.makeFirstResponder(self)
+        if isSpacePressed {
+            isPanning = true
+            lastDragLocation = convert(event.locationInWindow, from: nil)
+            NSCursor.closedHand.push()
+            return
+        }
+        super.mouseDown(with: event)
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        if isPanning {
+            let current = convert(event.locationInWindow, from: nil)
+            let scale = Float(window?.backingScaleFactor ?? 1.0)
+            let dx = Float(current.x - lastDragLocation.x) * scale
+            let dy = Float(-(current.y - lastDragLocation.y)) * scale
+            lastDragLocation = current
+            viewport.translate(by: SIMD2<Float>(dx, dy))
+            notifyViewportChanged()
+            return
+        }
+        super.mouseDragged(with: event)
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        if isPanning {
+            isPanning = false
+            NSCursor.pop()
+            return
+        }
+        super.mouseUp(with: event)
+    }
+
+    // MARK: - MTKViewDelegate
 
     func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {
         guard size.width > 0 && size.height > 0 else { return }
@@ -71,5 +190,25 @@ final class CanvasView: MTKView, MTKViewDelegate {
 
         commandBuffer.present(drawable)
         commandBuffer.commit()
+    }
+
+    // MARK: - Coordinate conversion
+
+    func backingPoint(from event: NSEvent) -> SIMD2<Float> {
+        let local = convert(event.locationInWindow, from: nil)
+        let scale = Float(window?.backingScaleFactor ?? 1.0)
+        // AppKit origin is bottom-left; Metal canvas origin is top-left
+        let x = Float(local.x) * scale
+        let y = Float(bounds.height - local.y) * scale
+        return SIMD2<Float>(x, y)
+    }
+
+    func documentPoint(from event: NSEvent) -> SIMD2<Float> {
+        viewport.viewToDocument(backingPoint(from: event))
+    }
+
+    private func notifyViewportChanged() {
+        needsDisplay = true
+        onViewportChanged?(viewport)
     }
 }
