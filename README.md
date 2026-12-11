@@ -20,7 +20,14 @@ A native macOS layered image editor inspired by the Jasc Paint Shop Pro (v7 to v
   - Press **`Tab`** to toggle palettes; left-click uses foreground, right-click uses background.
 - **Local-first privacy:** No telemetry and no network calls unless you explicitly enable a cloud AI provider for a document (M3).
 
-## Quick Start
+## Install via Homebrew
+
+```bash
+brew tap yusufk/tap
+brew install --cask paintdrop-pro
+```
+
+## Quick Start (from source)
 
 Requires macOS 14+, Xcode 26 SDK (Swift 6), and [XcodeGen](https://github.com/yonaskolb/XcodeGen) (`brew install xcodegen`).
 
