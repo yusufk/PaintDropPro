@@ -3,8 +3,9 @@
 Written 2026-12-10 by JARVIS (Kiro) so another tool can continue without the original conversation.
 
 ## State
-- **M0 (Engine spike) is complete** and all five 4K performance gates passed on the Intel dev Mac (see `docs/BENCHMARKS.md`).
-- The next task is **M1, Core editor** (see `docs/ROADMAP.md`). Do not break M0 performance gates as M1 features are added.
+- **M0 (Engine spike)** is complete and all five 4K performance gates passed on the Intel dev Mac (see `docs/BENCHMARKS.md`).
+- **M1 (Core editor)** is implemented: PSP-style window shell (left tool strip, top dynamic options bar, right Materials/Layers/History/Navigator palettes toggleable with Tab, bottom status bar, native document tabs), 13 tools (Move, Hand, Zoom, Rect/Ellipse/Lasso/Polygon/Magic Wand selections with marching ants, Crop, Brush, Eraser, Flood Fill, Eyedropper), all 12 blend modes, PNG/JPEG/TIFF/HEIC + `.pdrop` I/O, clipboard, drag-and-drop, and Image transforms (Crop, Resize, Canvas Size, Rotate, Flip).
+- The next milestone is **M2, Photo tools** (see `docs/ROADMAP.md`).
 
 ## Why this project exists
 Yusuf Kaka used Jasc Paint Shop Pro in the 1990s and 2000s. Jasc sold it to Corel in 2004 (not Adobe). It is Windows-only. In 2012 he asked on Google+ for a Mac equivalent and has never had a good one. He wants a modern, native Mac app with PSP's simple, fixed screen layout and its mix of raster and vector layers, strong photo correction tools, and a script recorder, plus an AI companion that collaborates on the document.

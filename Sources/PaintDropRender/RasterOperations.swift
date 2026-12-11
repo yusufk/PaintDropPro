@@ -42,7 +42,7 @@ public enum RasterOperations {
         }
         let ts = TileConstants.tileSize
         let coord = TileCoord(x: x / ts, y: y / ts)
-        if compositor.readCachedTilePixel(at: coord, x: x % ts, y: y % ts) == nil {
+        if compositor.hasDirtyTiles || compositor.readCachedTilePixel(at: coord, x: x % ts, y: y % ts) == nil {
             compositor.compositeAllTiles(for: document, pool: pool)
         }
         guard let premult = compositor.readCachedTilePixel(at: coord, x: x % ts, y: y % ts) else {

@@ -1,0 +1,529 @@
+import PaintDropCore
+import PaintDropRender
+import SwiftUI
+
+// MARK: - Left Vertical Tool Strip
+
+struct ToolStripView: View {
+    @ObservedObject var session: DocumentSession
+
+    var body: some View {
+        ScrollView(.vertical, showsIndicators: false) {
+            VStack(spacing: 4) {
+                ForEach(EditorTool.allCases) { tool in
+                    Button {
+                        session.activeTool = tool
+                    } label: {
+                        Image(systemName: tool.symbolName)
+                            .font(.system(size: 14, weight: .medium))
+                            .frame(width: 30, height: 28)
+                            .background(
+                                RoundedRectangle(cornerRadius: 6)
+                                    .fill(session.activeTool == tool ? Color.accentColor.opacity(0.22) : Color.clear)
+                            )
+                            .foregroundStyle(session.activeTool == tool ? Color.accentColor : Color.primary)
+                    }
+                    .buttonStyle(.plain)
+                    .help("\(tool.title) (\(tool.shortcutKey))")
+                    .accessibilityLabel("\(tool.title) tool")
+                }
+            }
+            .padding(.vertical, 8)
+            .padding(.horizontal, 5)
+        }
+        .frame(width: 42)
+        .background(.windowBackground)
+    }
+}
+
+// MARK: - Top Dynamic Tool Options Bar
+
+struct ToolOptionsBarView: View {
+    @ObservedObject var session: DocumentSession
+    var onZoomFit: () -> Void
+    var onZoomActual: () -> Void
+
+    var body: some View {
+        HStack(spacing: 14) {
+            Label(session.activeTool.title, systemImage: session.activeTool.symbolName)
+                .font(.system(size: 12, weight: .semibold))
+                .frame(minWidth: 110, alignment: .leading)
+
+            Divider().frame(height: 18)
+
+            switch session.activeTool {
+            case .brush, .eraser:
+                HStack(spacing: 6) {
+                    Text("Size")
+                    Slider(value: $session.brushDiameter, in: 1...250)
+                        .frame(width: 90)
+                    Text("\(Int(session.brushDiameter)) px")
+                        .monospacedDigit()
+                        .frame(width: 44, alignment: .trailing)
+                }
+                HStack(spacing: 6) {
+                    Text("Hardness")
+                    Slider(value: $session.brushHardness, in: 0...1)
+                        .frame(width: 75)
+                    Text("\(Int(session.brushHardness * 100))%")
+                        .monospacedDigit()
+                        .frame(width: 36, alignment: .trailing)
+                }
+                HStack(spacing: 6) {
+                    Text("Opacity")
+                    Slider(value: $session.brushOpacity, in: 0.05...1)
+                        .frame(width: 75)
+                    Text("\(Int(session.brushOpacity * 100))%")
+                        .monospacedDigit()
+                        .frame(width: 36, alignment: .trailing)
+                }
+                HStack(spacing: 6) {
+                    Text("Spacing")
+                    Slider(value: $session.brushSpacing, in: 0.05...1.0)
+                        .frame(width: 65)
+                }
+
+            case .fill, .magicWand:
+                HStack(spacing: 6) {
+                    Text("Tolerance")
+                    Slider(value: $session.fillTolerance, in: 0...1)
+                        .frame(width: 110)
+                    Text("\(Int(session.fillTolerance * 100))%")
+                        .monospacedDigit()
+                        .frame(width: 38, alignment: .trailing)
+                }
+                if session.activeTool == .magicWand {
+                    selectionModePicker
+                }
+
+            case .selectRect, .selectEllipse, .lasso, .polygonLasso:
+                selectionModePicker
+                HStack(spacing: 6) {
+                    Text("Feather")
+                    Stepper("\(session.selectionFeather) px", value: $session.selectionFeather, in: 0...64)
+                        .fixedSize()
+                }
+                Button("Apply Feather") {
+                    session.applyFeatherToSelection()
+                }
+                .disabled(session.selectionMask == nil || session.selectionFeather == 0)
+
+                Button("Deselect") {
+                    session.deselect()
+                }
+                .disabled(session.selectionMask == nil)
+
+            case .crop:
+                Text("Drag on canvas to crop, or:")
+                    .foregroundStyle(.secondary)
+                Button("Crop to Selection") {
+                    session.cropToSelection()
+                }
+                .disabled(session.selectionMask == nil)
+
+            case .zoom, .hand:
+                Button("Fit (⌘0)", action: onZoomFit)
+                Button("100% (⌘1)", action: onZoomActual)
+
+            case .move, .eyedropper:
+                Text(session.activeTool.hint)
+                    .foregroundStyle(.secondary)
+            }
+
+            Spacer()
+        }
+        .font(.system(size: 11))
+        .padding(.horizontal, 12)
+        .frame(height: 36)
+        .background(.windowBackground)
+    }
+
+    private var selectionModePicker: some View {
+        Picker("Mode", selection: $session.selectionMode) {
+            ForEach(SelectionCombineMode.allCases, id: \.self) { mode in
+                Text(mode.displayName).tag(mode)
+            }
+        }
+        .pickerStyle(.segmented)
+        .frame(width: 185)
+    }
+}
+
+// MARK: - Right Docked Palette Stack (Materials, Layers, History, Navigator)
+
+struct RightPalettesView: View {
+    @ObservedObject var session: DocumentSession
+    var onZoomFit: () -> Void
+    var onZoomActual: () -> Void
+    var onZoomChanged: (Float) -> Void
+
+    @State private var showMaterials = true
+    @State private var showLayers = true
+    @State private var showHistory = true
+    @State private var showNavigator = true
+
+    private let quickSwatches: [ColorRGBA] = [
+        .black, .white,
+        ColorRGBA(r: 0.85, g: 0.16, b: 0.18, a: 1),
+        ColorRGBA(r: 0.95, g: 0.55, b: 0.12, a: 1),
+        ColorRGBA(r: 0.95, g: 0.82, b: 0.15, a: 1),
+        ColorRGBA(r: 0.18, g: 0.68, b: 0.30, a: 1),
+        ColorRGBA(r: 0.12, g: 0.45, b: 0.88, a: 1),
+        ColorRGBA(r: 0.55, g: 0.25, b: 0.82, a: 1),
+    ]
+
+    var body: some View {
+        ScrollView(.vertical) {
+            VStack(spacing: 8) {
+                DisclosureGroup("Materials", isExpanded: $showMaterials) {
+                    materialsContent
+                        .padding(.top, 6)
+                }
+                .paletteCard()
+
+                DisclosureGroup("Layers", isExpanded: $showLayers) {
+                    layersContent
+                        .padding(.top, 6)
+                }
+                .paletteCard()
+
+                DisclosureGroup("History", isExpanded: $showHistory) {
+                    historyContent
+                        .padding(.top, 6)
+                }
+                .paletteCard()
+
+                DisclosureGroup("Navigator", isExpanded: $showNavigator) {
+                    navigatorContent
+                        .padding(.top, 6)
+                }
+                .paletteCard()
+            }
+            .padding(8)
+        }
+        .frame(width: 256)
+        .background(.windowBackground)
+    }
+
+    // MARK: Materials
+
+    private var materialsContent: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 12) {
+                // Classic PSP overlapping FG / BG swatches
+                ZStack(alignment: .topLeading) {
+                    RoundedRectangle(cornerRadius: 4)
+                        .fill(session.backgroundColor.swiftUIColor)
+                        .overlay(RoundedRectangle(cornerRadius: 4).stroke(Color.primary.opacity(0.35), lineWidth: 1))
+                        .frame(width: 28, height: 28)
+                        .offset(x: 16, y: 14)
+                        .accessibilityLabel("Background colour swatch")
+
+                    RoundedRectangle(cornerRadius: 4)
+                        .fill(session.foregroundColor.swiftUIColor)
+                        .overlay(RoundedRectangle(cornerRadius: 4).stroke(Color.primary.opacity(0.5), lineWidth: 1))
+                        .frame(width: 28, height: 28)
+                        .accessibilityLabel("Foreground colour swatch")
+                }
+                .frame(width: 48, height: 44)
+
+                VStack(alignment: .leading, spacing: 4) {
+                    ColorPicker(
+                        "Foreground",
+                        selection: Binding(
+                            get: { session.foregroundColor.swiftUIColor },
+                            set: { session.foregroundColor = ColorRGBA.fromSwiftUIColor($0) }
+                        ),
+                        supportsOpacity: true
+                    )
+                    ColorPicker(
+                        "Background",
+                        selection: Binding(
+                            get: { session.backgroundColor.swiftUIColor },
+                            set: { session.backgroundColor = ColorRGBA.fromSwiftUIColor($0) }
+                        ),
+                        supportsOpacity: true
+                    )
+                }
+                .font(.system(size: 11))
+            }
+
+            HStack(spacing: 6) {
+                Button("Swap (X)") { session.swapColors() }
+                Button("Reset (D)") { session.resetColors() }
+                Spacer()
+            }
+            .font(.system(size: 11))
+
+            HStack(spacing: 5) {
+                ForEach(Array(quickSwatches.enumerated()), id: \.offset) { _, swatch in
+                    Button {
+                        session.foregroundColor = swatch
+                    } label: {
+                        RoundedRectangle(cornerRadius: 3)
+                            .fill(swatch.swiftUIColor)
+                            .overlay(RoundedRectangle(cornerRadius: 3).stroke(Color.primary.opacity(0.25), lineWidth: 1))
+                            .frame(width: 21, height: 18)
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+        }
+    }
+
+    // MARK: Layers
+
+    private var layersContent: some View {
+        VStack(spacing: 8) {
+            if let active = session.activeLayer {
+                HStack(spacing: 6) {
+                    Picker(
+                        "Blend",
+                        selection: Binding(
+                            get: { active.blendMode },
+                            set: { session.setLayerBlendMode(id: active.id, blendMode: $0) }
+                        )
+                    ) {
+                        ForEach(PaintDropCore.BlendMode.allCases, id: \.self) { mode in
+                            Text(mode.displayName).tag(mode)
+                        }
+                    }
+                    .labelsHidden()
+                    .frame(maxWidth: .infinity)
+                }
+
+                HStack(spacing: 6) {
+                    Text("Opacity")
+                        .font(.system(size: 11))
+                    Slider(
+                        value: Binding(
+                            get: { Double(active.opacity) },
+                            set: { session.setLayerOpacity(id: active.id, opacity: Float($0)) }
+                        ),
+                        in: 0...1
+                    )
+                    Text("\(Int(round(active.opacity * 100)))%")
+                        .font(.system(size: 11))
+                        .monospacedDigit()
+                        .frame(width: 34, alignment: .trailing)
+                }
+            }
+
+            // Display layers top-to-bottom (reversed from bottom-to-top compositing order)
+            VStack(spacing: 2) {
+                ForEach(Array(session.document.layers.nodes.reversed()), id: \.id) { node in
+                    layerRow(node)
+                }
+            }
+
+            HStack(spacing: 6) {
+                Button { session.addNewLayer() } label: { Image(systemName: "plus") }
+                    .help("New Layer")
+                    .accessibilityLabel("New Layer")
+                Button { session.duplicateActiveLayer() } label: { Image(systemName: "plus.square.on.square") }
+                    .help("Duplicate Layer")
+                    .accessibilityLabel("Duplicate Layer")
+                Button { session.moveLayer(id: session.activeLayerID, direction: 1) } label: { Image(systemName: "arrow.up") }
+                    .help("Move Layer Up")
+                    .accessibilityLabel("Move Layer Up")
+                Button { session.moveLayer(id: session.activeLayerID, direction: -1) } label: { Image(systemName: "arrow.down") }
+                    .help("Move Layer Down")
+                    .accessibilityLabel("Move Layer Down")
+                Spacer()
+                Button { session.removeLayer(id: session.activeLayerID) } label: { Image(systemName: "trash") }
+                    .disabled(session.document.layers.count <= 1)
+                    .help("Delete Layer")
+                    .accessibilityLabel("Delete Layer")
+            }
+            .buttonStyle(.borderless)
+        }
+    }
+
+    private func layerRow(_ node: LayerNode) -> some View {
+        let isSelected = node.id == session.activeLayerID
+        return HStack(spacing: 6) {
+            Button {
+                session.setLayerVisible(id: node.id, visible: !node.visible)
+            } label: {
+                Image(systemName: node.visible ? "eye" : "eye.slash")
+                    .font(.system(size: 11))
+                    .foregroundStyle(node.visible ? Color.primary : Color.secondary)
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(node.visible ? "Hide \(node.name)" : "Show \(node.name)")
+
+            Text(node.name)
+                .font(.system(size: 11, weight: isSelected ? .semibold : .regular))
+                .lineLimit(1)
+
+            Spacer()
+
+            Text("\(Int(round(node.opacity * 100)))%")
+                .font(.system(size: 10))
+                .foregroundStyle(.secondary)
+                .monospacedDigit()
+        }
+        .padding(.horizontal, 6)
+        .padding(.vertical, 4)
+        .background(
+            RoundedRectangle(cornerRadius: 5)
+                .fill(isSelected ? Color.accentColor.opacity(0.2) : Color.clear)
+        )
+        .contentShape(Rectangle())
+        .onTapGesture {
+            session.activeLayerID = node.id
+        }
+    }
+
+    // MARK: History
+
+    private var historyContent: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Button("Undo") { session.undo() }
+                    .disabled(!session.history.canUndo)
+                Button("Redo") { session.redo() }
+                    .disabled(!session.history.canRedo)
+                Spacer()
+                Text("\(session.history.undoCount) steps")
+                    .font(.system(size: 10))
+                    .foregroundStyle(.secondary)
+            }
+            .font(.system(size: 11))
+
+            if session.history.undoEntries.isEmpty {
+                Text("No edits yet")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+            } else {
+                VStack(alignment: .leading, spacing: 2) {
+                    ForEach(Array(session.history.undoEntries.suffix(8).enumerated()), id: \.offset) { _, cmd in
+                        HStack {
+                            Text(cmd.name)
+                                .font(.system(size: 11))
+                                .lineLimit(1)
+                            Spacer()
+                            originBadge(cmd.origin)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func originBadge(_ origin: Origin) -> some View {
+        switch origin {
+        case .user:
+            EmptyView()
+        case .script:
+            Text("Script")
+                .font(.system(size: 9, weight: .semibold))
+                .padding(.horizontal, 4)
+                .background(Capsule().fill(Color.orange.opacity(0.2)))
+        case .ai:
+            Text("AI")
+                .font(.system(size: 9, weight: .semibold))
+                .padding(.horizontal, 4)
+                .background(Capsule().fill(Color.purple.opacity(0.2)))
+        }
+    }
+
+    // MARK: Navigator
+
+    private var navigatorContent: some View {
+        VStack(spacing: 6) {
+            if let img = session.navigatorImage {
+                Image(nsImage: img)
+                    .resizable()
+                    .aspectRatio(contentMode: .fit)
+                    .frame(maxWidth: .infinity, maxHeight: 110)
+                    .background(Color.black.opacity(0.15))
+                    .clipShape(RoundedRectangle(cornerRadius: 4))
+            }
+
+            HStack(spacing: 6) {
+                Slider(
+                    value: Binding(
+                        get: { Double(session.viewport.zoom) },
+                        set: { onZoomChanged(Float($0)) }
+                    ),
+                    in: 0.1...4.0
+                )
+                Text("\(Int(round(session.viewport.zoom * 100)))%")
+                    .font(.system(size: 11))
+                    .monospacedDigit()
+                    .frame(width: 42, alignment: .trailing)
+            }
+
+            HStack {
+                Button("Fit", action: onZoomFit)
+                Button("100%", action: onZoomActual)
+                Spacer()
+            }
+            .font(.system(size: 11))
+        }
+    }
+}
+
+private extension View {
+    func paletteCard() -> some View {
+        self
+            .font(.system(size: 12, weight: .semibold))
+            .padding(8)
+            .background(
+                RoundedRectangle(cornerRadius: 8)
+                    .fill(Color(nsColor: .controlBackgroundColor))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 8)
+                    .stroke(Color.primary.opacity(0.08), lineWidth: 1)
+            )
+    }
+}
+
+// MARK: - Bottom Status Bar
+
+struct StatusBarView: View {
+    @ObservedObject var session: DocumentSession
+
+    var body: some View {
+        HStack(spacing: 14) {
+            if let pt = session.cursorDocPoint {
+                Text("X: \(Int(pt.x))  Y: \(Int(pt.y))")
+                    .monospacedDigit()
+                    .frame(width: 115, alignment: .leading)
+            } else {
+                Text("X: —  Y: —")
+                    .foregroundStyle(.secondary)
+                    .frame(width: 115, alignment: .leading)
+            }
+
+            Divider().frame(height: 12)
+
+            Text("\(Int(round(session.viewport.zoom * 100)))%")
+                .monospacedDigit()
+                .frame(width: 48, alignment: .leading)
+
+            Divider().frame(height: 12)
+
+            Text("\(session.document.size.width) × \(session.document.size.height) px")
+                .monospacedDigit()
+
+            Divider().frame(height: 12)
+
+            Text("RGBA 16F · \(session.document.colorSpace.rawValue)")
+                .foregroundStyle(.secondary)
+
+            Spacer()
+
+            Text(session.activeTool.hint)
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+        }
+        .font(.system(size: 11))
+        .padding(.horizontal, 12)
+        .frame(height: 24)
+        .background(.windowBackground)
+    }
+}

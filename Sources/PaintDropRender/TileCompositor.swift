@@ -120,6 +120,10 @@ public final class TileCompositor: @unchecked Sendable {
         cachedTiles.count
     }
 
+    public var hasDirtyTiles: Bool {
+        allDirty || !dirtyTiles.isEmpty
+    }
+
     public func invalidateAll() {
         allDirty = true
         dirtyTiles.removeAll()

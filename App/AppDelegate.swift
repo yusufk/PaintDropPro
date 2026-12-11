@@ -1,69 +1,15 @@
 import AppKit
 import PaintDropCore
 import PaintDropRender
+import UniformTypeIdentifiers
 
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
-    private var mainWindow: NSWindow?
-    private var canvasView: CanvasView?
+    private var windowControllers: [EditorWindowController] = []
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         setupMenus()
-
-        let window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 1280, height: 800),
-            styleMask: [.titled, .closable, .miniaturizable, .resizable],
-            backing: .buffered,
-            defer: false
-        )
-        window.title = "PaintDrop Pro (M0 Spike)"
-
-        do {
-            let pool = try TileTexturePool()
-            let history = History()
-            let size = PixelSize(width: 3840, height: 2160)
-            let bg = Layer(
-                name: "Background",
-                opacity: 1.0,
-                kind: .raster(pool.makeLayerTileStore(size: size, fillColor: ColorRGBA(r: 0.96, g: 0.95, b: 0.92, a: 1.0)))
-            )
-            let mid = Layer(
-                name: "Mid Tint",
-                opacity: 0.35,
-                kind: .raster(pool.makeLayerTileStore(size: size, fillColor: ColorRGBA(r: 0.15, g: 0.45, b: 0.85, a: 1.0)))
-            )
-            let top = Layer(
-                name: "Paint Layer",
-                opacity: 1.0,
-                kind: .raster(TileStore())
-            )
-            let doc = Document(
-                size: size,
-                layers: LayerTree(nodes: [.layer(bg), .layer(mid), .layer(top)])
-            )
-            let canvas = try CanvasView(
-                frame: window.contentLayoutRect,
-                document: doc,
-                activeLayerID: top.id,
-                tilePool: pool,
-                history: history
-            )
-            canvas.autoresizingMask = [.width, .height]
-            canvas.onViewportChanged = { [weak window] vp in
-                let pct = Int(round(vp.zoom * 100))
-                window?.title = "PaintDrop Pro (M0 Spike) - \(pct)%"
-            }
-            window.contentView = canvas
-            window.makeFirstResponder(canvas)
-            self.canvasView = canvas
-        } catch {
-            NSLog("Failed to initialize Metal canvas: \(error)")
-        }
-
-        window.center()
-        window.makeKeyAndOrderFront(nil)
-        self.mainWindow = window
-
+        openBlankDocument(asTab: false)
         NSApp.activate(ignoringOtherApps: true)
     }
 
@@ -71,72 +17,218 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         true
     }
 
+    /// Handles drag-and-drop onto the Dock icon or Finder "Open With".
+    func application(_ application: NSApplication, open urls: [URL]) {
+        openFiles(urls)
+    }
+
+    // MARK: - Document Lifecycle
+
+    @objc func newDocument(_ sender: Any?) {
+        let alert = NSAlert()
+        alert.messageText = "New Image"
+        alert.addButton(withTitle: "Create")
+        alert.addButton(withTitle: "Cancel")
+
+        let stack = NSStackView()
+        stack.orientation = .vertical
+        stack.spacing = 8
+        stack.frame = NSRect(x: 0, y: 0, width: 220, height: 56)
+
+        let wField = NSTextField(string: "1920")
+        let hField = NSTextField(string: "1080")
+        stack.addArrangedSubview(NSStackView(views: [NSTextField(labelWithString: "Width (px):"), wField]))
+        stack.addArrangedSubview(NSStackView(views: [NSTextField(labelWithString: "Height (px):"), hField]))
+        alert.accessoryView = stack
+
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        let w = max(1, min(16384, Int(wField.stringValue) ?? 1920))
+        let h = max(1, min(16384, Int(hField.stringValue) ?? 1080))
+        openBlankDocument(width: w, height: h, asTab: !windowControllers.isEmpty)
+    }
+
+    @objc func openDocument(_ sender: Any?) {
+        let panel = NSOpenPanel()
+        panel.allowsMultipleSelection = true
+        panel.canChooseDirectories = false
+        var types: [UTType] = [.png, .jpeg, .tiff, .heic, .gif, .bmp]
+        if let pdrop = UTType(filenameExtension: "pdrop") {
+            types.insert(pdrop, at: 0)
+        }
+        panel.allowedContentTypes = types
+
+        if panel.runModal() == .OK {
+            openFiles(panel.urls)
+        }
+    }
+
+    private func openBlankDocument(width: Int = 1920, height: Int = 1080, asTab: Bool) {
+        do {
+            let session = try DocumentSession.makeDefaultBlank(width: width, height: height, fillColor: .white)
+            presentController(for: session, asTab: asTab)
+        } catch {
+            NSLog("Failed to create blank document: \(error)")
+        }
+    }
+
+    private func openFiles(_ urls: [URL]) {
+        for url in urls {
+            do {
+                let pool = try TileTexturePool()
+                let doc: Document
+                if url.pathExtension.lowercased() == "pdrop" {
+                    doc = try PdropDocumentCodec.open(from: url, store: pool)
+                } else {
+                    doc = try ImageIOBridge.importDocument(from: url, pool: pool)
+                }
+                let session = try DocumentSession(document: doc, tilePool: pool, fileURL: url)
+                NSDocumentController.shared.noteNewRecentDocumentURL(url)
+                presentController(for: session, asTab: !windowControllers.isEmpty)
+            } catch {
+                let alert = NSAlert()
+                alert.messageText = "Could not open \(url.lastPathComponent)"
+                alert.informativeText = error.localizedDescription
+                alert.runModal()
+            }
+        }
+    }
+
+    private func presentController(for session: DocumentSession, asTab: Bool) {
+        let controller = EditorWindowController(session: session) { [weak self] urls in
+            self?.openFiles(urls)
+        }
+
+        NotificationCenter.default.addObserver(
+            forName: NSWindow.willCloseNotification,
+            object: controller.window,
+            queue: .main
+        ) { [weak self, weak controller] _ in
+            guard let self, let controller else { return }
+            MainActor.assumeIsolated {
+                self.windowControllers.removeAll { $0 === controller }
+            }
+        }
+
+        if asTab, let keyWindow = NSApp.keyWindow ?? windowControllers.last?.window,
+           let newWindow = controller.window {
+            keyWindow.addTabbedWindow(newWindow, ordered: .above)
+            newWindow.makeKeyAndOrderFront(nil)
+        } else {
+            controller.showWindow(nil)
+        }
+        windowControllers.append(controller)
+    }
+
+    // MARK: - Main Menu
+
     private func setupMenus() {
         let mainMenu = NSMenu()
 
-        // App menu
-        let appMenuItem = NSMenuItem()
-        mainMenu.addItem(appMenuItem)
+        // App Menu
+        let appItem = NSMenuItem()
+        mainMenu.addItem(appItem)
         let appMenu = NSMenu()
-        appMenu.addItem(
-            withTitle: "Quit PaintDrop Pro",
-            action: #selector(NSApplication.terminate(_:)),
-            keyEquivalent: "q"
-        )
-        appMenuItem.submenu = appMenu
+        appMenu.addItem(withTitle: "About PaintDrop Pro", action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)), keyEquivalent: "")
+        appMenu.addItem(.separator())
+        appMenu.addItem(withTitle: "Hide PaintDrop Pro", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
+        appMenu.addItem(withTitle: "Quit PaintDrop Pro", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        appItem.submenu = appMenu
 
-        // Edit menu (Cmd+Z, Shift+Cmd+Z)
-        let editMenuItem = NSMenuItem()
-        mainMenu.addItem(editMenuItem)
+        // File Menu
+        let fileItem = NSMenuItem()
+        mainMenu.addItem(fileItem)
+        let fileMenu = NSMenu(title: "File")
+        fileMenu.addItem(withTitle: "New…", action: #selector(newDocument(_:)), keyEquivalent: "n")
+        fileMenu.addItem(withTitle: "Open…", action: #selector(openDocument(_:)), keyEquivalent: "o")
+        fileMenu.addItem(.separator())
+        fileMenu.addItem(withTitle: "Save", action: #selector(EditorWindowController.saveDocument(_:)), keyEquivalent: "s")
+        let saveAs = NSMenuItem(title: "Save As…", action: #selector(EditorWindowController.saveDocumentAs(_:)), keyEquivalent: "S")
+        saveAs.keyEquivalentModifierMask = [.command, .shift]
+        fileMenu.addItem(saveAs)
+
+        let exportItem = NSMenuItem(title: "Export", action: nil, keyEquivalent: "")
+        let exportMenu = NSMenu(title: "Export")
+        exportMenu.addItem(withTitle: "PNG…", action: #selector(EditorWindowController.exportPNG(_:)), keyEquivalent: "")
+        exportMenu.addItem(withTitle: "JPEG…", action: #selector(EditorWindowController.exportJPEG(_:)), keyEquivalent: "")
+        exportMenu.addItem(withTitle: "TIFF…", action: #selector(EditorWindowController.exportTIFF(_:)), keyEquivalent: "")
+        exportMenu.addItem(withTitle: "HEIC…", action: #selector(EditorWindowController.exportHEIC(_:)), keyEquivalent: "")
+        exportItem.submenu = exportMenu
+        fileMenu.addItem(exportItem)
+
+        fileMenu.addItem(.separator())
+        fileMenu.addItem(withTitle: "Close Window", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
+        fileItem.submenu = fileMenu
+
+        // Edit Menu
+        let editItem = NSMenuItem()
+        mainMenu.addItem(editItem)
         let editMenu = NSMenu(title: "Edit")
-        editMenu.addItem(
-            withTitle: "Undo",
-            action: #selector(CanvasView.performUndo(_:)),
-            keyEquivalent: "z"
-        )
-        let redoItem = NSMenuItem(
-            title: "Redo",
-            action: #selector(CanvasView.performRedo(_:)),
-            keyEquivalent: "Z"
-        )
-        redoItem.keyEquivalentModifierMask = [.command, .shift]
-        editMenu.addItem(redoItem)
-        editMenuItem.submenu = editMenu
+        editMenu.addItem(withTitle: "Undo", action: #selector(EditorWindowController.performUndo(_:)), keyEquivalent: "z")
+        let redo = NSMenuItem(title: "Redo", action: #selector(EditorWindowController.performRedo(_:)), keyEquivalent: "Z")
+        redo.keyEquivalentModifierMask = [.command, .shift]
+        editMenu.addItem(redo)
+        editMenu.addItem(.separator())
+        editMenu.addItem(withTitle: "Cut", action: #selector(EditorWindowController.cutSelection(_:)), keyEquivalent: "x")
+        editMenu.addItem(withTitle: "Copy", action: #selector(EditorWindowController.copySelection(_:)), keyEquivalent: "c")
+        editMenu.addItem(withTitle: "Paste as New Layer", action: #selector(EditorWindowController.pasteAsLayer(_:)), keyEquivalent: "v")
+        editItem.submenu = editMenu
 
-        // View menu (Cmd+0, Cmd+1, Cmd++, Cmd+-)
-        let viewMenuItem = NSMenuItem()
-        mainMenu.addItem(viewMenuItem)
+        // Image Menu
+        let imageItem = NSMenuItem()
+        mainMenu.addItem(imageItem)
+        let imageMenu = NSMenu(title: "Image")
+        imageMenu.addItem(withTitle: "Crop to Selection", action: #selector(EditorWindowController.cropToSelection(_:)), keyEquivalent: "")
+        imageMenu.addItem(.separator())
+        imageMenu.addItem(withTitle: "Resize Image…", action: #selector(EditorWindowController.showResizeDialog(_:)), keyEquivalent: "")
+        imageMenu.addItem(withTitle: "Canvas Size…", action: #selector(EditorWindowController.showCanvasSizeDialog(_:)), keyEquivalent: "")
+        imageMenu.addItem(.separator())
+        imageMenu.addItem(withTitle: "Rotate 90° Clockwise", action: #selector(EditorWindowController.rotate90CW(_:)), keyEquivalent: "")
+        imageMenu.addItem(withTitle: "Rotate 90° Counter-Clockwise", action: #selector(EditorWindowController.rotate90CCW(_:)), keyEquivalent: "")
+        imageMenu.addItem(withTitle: "Rotate 180°", action: #selector(EditorWindowController.rotate180(_:)), keyEquivalent: "")
+        imageMenu.addItem(.separator())
+        imageMenu.addItem(withTitle: "Flip Horizontal", action: #selector(EditorWindowController.flipHorizontal(_:)), keyEquivalent: "")
+        imageMenu.addItem(withTitle: "Flip Vertical", action: #selector(EditorWindowController.flipVertical(_:)), keyEquivalent: "")
+        imageItem.submenu = imageMenu
+
+        // Selection Menu
+        let selItem = NSMenuItem()
+        mainMenu.addItem(selItem)
+        let selMenu = NSMenu(title: "Selection")
+        selMenu.addItem(withTitle: "Select All", action: #selector(EditorWindowController.selectAllCanvas(_:)), keyEquivalent: "a")
+        selMenu.addItem(withTitle: "Deselect", action: #selector(EditorWindowController.deselectCanvas(_:)), keyEquivalent: "d")
+        let inv = NSMenuItem(title: "Invert Selection", action: #selector(EditorWindowController.invertSelectionCanvas(_:)), keyEquivalent: "I")
+        inv.keyEquivalentModifierMask = [.command, .shift]
+        selMenu.addItem(inv)
+        selItem.submenu = selMenu
+
+        // View Menu
+        let viewItem = NSMenuItem()
+        mainMenu.addItem(viewItem)
         let viewMenu = NSMenu(title: "View")
-        viewMenu.addItem(
-            withTitle: "Fit to Window",
-            action: #selector(CanvasView.fitToWindow(_:)),
-            keyEquivalent: "0"
-        )
-        viewMenu.addItem(
-            withTitle: "Actual Pixels",
-            action: #selector(CanvasView.actualPixels(_:)),
-            keyEquivalent: "1"
-        )
-        viewMenu.addItem(NSMenuItem.separator())
-        viewMenu.addItem(
-            withTitle: "Zoom In",
-            action: #selector(CanvasView.zoomIn(_:)),
-            keyEquivalent: "+"
-        )
-        let zoomInEq = NSMenuItem(
-            title: "Zoom In",
-            action: #selector(CanvasView.zoomIn(_:)),
-            keyEquivalent: "="
-        )
+        viewMenu.addItem(withTitle: "Fit to Window", action: #selector(CanvasView.fitToWindow(_:)), keyEquivalent: "0")
+        viewMenu.addItem(withTitle: "Actual Pixels", action: #selector(CanvasView.actualPixels(_:)), keyEquivalent: "1")
+        viewMenu.addItem(.separator())
+        viewMenu.addItem(withTitle: "Zoom In", action: #selector(CanvasView.zoomIn(_:)), keyEquivalent: "+")
+        let zoomInEq = NSMenuItem(title: "Zoom In", action: #selector(CanvasView.zoomIn(_:)), keyEquivalent: "=")
         zoomInEq.isAlternate = true
         zoomInEq.keyEquivalentModifierMask = [.command]
         viewMenu.addItem(zoomInEq)
-        viewMenu.addItem(
-            withTitle: "Zoom Out",
-            action: #selector(CanvasView.zoomOut(_:)),
-            keyEquivalent: "-"
-        )
-        viewMenuItem.submenu = viewMenu
+        viewMenu.addItem(withTitle: "Zoom Out", action: #selector(CanvasView.zoomOut(_:)), keyEquivalent: "-")
+        viewMenu.addItem(.separator())
+        viewMenu.addItem(withTitle: "Toggle Palettes (Tab)", action: #selector(EditorWindowController.togglePalettes(_:)), keyEquivalent: "")
+        viewItem.submenu = viewMenu
+
+        // Window Menu
+        let windowItem = NSMenuItem()
+        mainMenu.addItem(windowItem)
+        let windowMenu = NSMenu(title: "Window")
+        windowMenu.addItem(withTitle: "Minimize", action: #selector(NSWindow.performMiniaturize(_:)), keyEquivalent: "m")
+        windowMenu.addItem(withTitle: "Zoom", action: #selector(NSWindow.performZoom(_:)), keyEquivalent: "")
+        windowMenu.addItem(.separator())
+        windowMenu.addItem(withTitle: "Show Next Tab", action: #selector(NSWindow.selectNextTab(_:)), keyEquivalent: "")
+        windowMenu.addItem(withTitle: "Show Previous Tab", action: #selector(NSWindow.selectPreviousTab(_:)), keyEquivalent: "")
+        windowItem.submenu = windowMenu
+        NSApp.windowsMenu = windowMenu
 
         NSApp.mainMenu = mainMenu
     }

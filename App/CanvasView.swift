@@ -2,65 +2,50 @@ import AppKit
 import MetalKit
 import PaintDropCore
 import PaintDropRender
+import QuartzCore
+import UniformTypeIdentifiers
 import simd
 
 @MainActor
 final class CanvasView: MTKView, MTKViewDelegate {
-    var document: Document
-    let tilePool: TileTexturePool
-    let compositor: TileCompositor
-    let brushEngine: BrushEngine
-    let history: History
-    var activeLayerID: UUID
-    var brushSettings = BrushSettings(
-        diameter: 48,
-        hardness: 0.75,
-        spacing: 0.2,
-        color: ColorRGBA(r: 0.88, g: 0.18, b: 0.22, a: 1.0),
-        opacity: 0.9
-    )
+    let session: DocumentSession
+    var onTogglePalettes: (() -> Void)?
+    var onOpenDroppedFiles: (([URL]) -> Void)?
 
-    var viewport: ViewportTransform
     private var hasFittedInitialViewport = false
-
     private var isSpacePressed = false
     private var isPanning = false
     private var lastDragLocation: NSPoint = .zero
+    private var trackingArea: NSTrackingArea?
+
+    // Tool drag state
     private var activeStroke: BrushEngine.StrokeSession?
+    private var dragStartDoc: SIMD2<Float>?
+    private var dragCurrentDoc: SIMD2<Float>?
+    private var lassoPoints: [(Float, Float)] = []
+    private var polygonPoints: [(Float, Float)] = []
 
-    var onViewportChanged: ((ViewportTransform) -> Void)?
+    // Marching ants selection overlay
+    private let antsLayer = CAShapeLayer()
+    private let antsBackLayer = CAShapeLayer()
 
-    init(
-        frame: NSRect,
-        document: Document,
-        activeLayerID: UUID,
-        tilePool: TileTexturePool,
-        history: History
-    ) throws {
-        self.document = document
-        self.activeLayerID = activeLayerID
-        self.tilePool = tilePool
-        self.history = history
-        self.compositor = try TileCompositor(
-            device: tilePool.device,
-            commandQueue: tilePool.commandQueue,
-            colorPixelFormat: .bgra8Unorm
-        )
-        self.brushEngine = try BrushEngine(
-            device: tilePool.device,
-            commandQueue: tilePool.commandQueue
-        )
-        self.viewport = ViewportTransform(
-            documentSize: document.size,
-            viewportSize: SIMD2<Float>(Float(max(1, frame.width)), Float(max(1, frame.height)))
-        )
-
-        super.init(frame: frame, device: tilePool.device)
+    init(frame: NSRect, session: DocumentSession) {
+        self.session = session
+        super.init(frame: frame, device: session.tilePool.device)
         self.colorPixelFormat = .bgra8Unorm
         self.clearColor = MTLClearColor(red: 0.16, green: 0.16, blue: 0.17, alpha: 1.0)
         self.enableSetNeedsDisplay = true
         self.isPaused = true
         self.delegate = self
+
+        self.wantsLayer = true
+        setupMarchingAntsOverlay()
+        registerForDraggedTypes([.fileURL, .png, .tiff])
+
+        session.onCanvasNeedsDisplay = { [weak self] in
+            self?.refreshSelectionOverlay()
+            self?.needsDisplay = true
+        }
     }
 
     @available(*, unavailable)
@@ -70,90 +55,179 @@ final class CanvasView: MTKView, MTKViewDelegate {
 
     override var acceptsFirstResponder: Bool { true }
 
-    // MARK: - Actions
-
-    @objc func performUndo(_ sender: Any?) {
-        do {
-            if try history.undo(on: &document, store: tilePool) {
-                compositor.invalidateAll()
-                needsDisplay = true
-            }
-        } catch {
-            NSLog("Undo failed: \(error)")
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let existing = trackingArea {
+            removeTrackingArea(existing)
         }
+        let area = NSTrackingArea(
+            rect: bounds,
+            options: [.activeInKeyWindow, .mouseMoved, .mouseEnteredAndExited, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        trackingArea = area
     }
 
-    @objc func performRedo(_ sender: Any?) {
-        do {
-            if try history.redo(on: &document, store: tilePool) {
-                compositor.invalidateAll()
-                needsDisplay = true
-            }
-        } catch {
-            NSLog("Redo failed: \(error)")
-        }
+    override func layout() {
+        super.layout()
+        antsBackLayer.frame = bounds
+        antsLayer.frame = bounds
+        refreshSelectionOverlay()
     }
+
+    // MARK: - Marching Ants Overlay
+
+    private func setupMarchingAntsOverlay() {
+        antsBackLayer.fillColor = nil
+        antsBackLayer.strokeColor = NSColor.black.withAlphaComponent(0.85).cgColor
+        antsBackLayer.lineWidth = 1.0
+
+        antsLayer.fillColor = nil
+        antsLayer.strokeColor = NSColor.white.cgColor
+        antsLayer.lineWidth = 1.0
+        antsLayer.lineDashPattern = [5, 5]
+
+        let anim = CABasicAnimation(keyPath: "lineDashPhase")
+        anim.fromValue = 0
+        anim.toValue = 10
+        anim.duration = 0.45
+        anim.repeatCount = .infinity
+        antsLayer.add(anim, forKey: "marchingAnts")
+
+        layer?.addSublayer(antsBackLayer)
+        layer?.addSublayer(antsLayer)
+    }
+
+    func refreshSelectionOverlay() {
+        let path = CGMutablePath()
+
+        if let start = dragStartDoc, let cur = dragCurrentDoc,
+           session.activeTool == .selectRect || session.activeTool == .selectEllipse || session.activeTool == .crop {
+            let r = viewRect(fromDoc: start, toDoc: cur)
+            if session.activeTool == .selectEllipse {
+                path.addEllipse(in: r)
+            } else {
+                path.addRect(r)
+            }
+        } else if !lassoPoints.isEmpty {
+            addPolygon(lassoPoints, closed: false, to: path)
+        } else if !polygonPoints.isEmpty {
+            addPolygon(polygonPoints, closed: false, to: path)
+        } else if let box = session.selectionMask?.boundingBox(), !box.isEmpty {
+            let p0 = SIMD2<Float>(Float(box.x), Float(box.y))
+            let p1 = SIMD2<Float>(Float(box.maxX), Float(box.maxY))
+            path.addRect(viewRect(fromDoc: p0, toDoc: p1))
+        }
+
+        antsBackLayer.path = path
+        antsLayer.path = path
+    }
+
+    private func addPolygon(_ pts: [(Float, Float)], closed: Bool, to path: CGMutablePath) {
+        guard let first = pts.first else { return }
+        path.move(to: viewPoint(fromDoc: SIMD2<Float>(first.0, first.1)))
+        for p in pts.dropFirst() {
+            path.addLine(to: viewPoint(fromDoc: SIMD2<Float>(p.0, p.1)))
+        }
+        if closed { path.closeSubpath() }
+    }
+
+    // MARK: - View actions
 
     @objc func fitToWindow(_ sender: Any?) {
-        viewport.fitToViewport(padding: 48)
+        session.viewport.fitToViewport(padding: 48)
         notifyViewportChanged()
     }
 
     @objc func actualPixels(_ sender: Any?) {
-        viewport.setActualPixels()
+        session.viewport.setActualPixels()
         notifyViewportChanged()
     }
 
     @objc func zoomIn(_ sender: Any?) {
-        let center = viewport.viewportSize * 0.5
-        viewport.zoom(by: 1.25, around: center)
+        let center = session.viewport.viewportSize * 0.5
+        session.viewport.zoom(by: 1.25, around: center)
         notifyViewportChanged()
     }
 
     @objc func zoomOut(_ sender: Any?) {
-        let center = viewport.viewportSize * 0.5
-        viewport.zoom(by: 1.0 / 1.25, around: center)
+        let center = session.viewport.viewportSize * 0.5
+        session.viewport.zoom(by: 1.0 / 1.25, around: center)
         notifyViewportChanged()
     }
 
-    // MARK: - Input handling
-
-    override func magnify(with event: NSEvent) {
-        let point = backingPoint(from: event)
-        let factor = Float(max(0.1, 1.0 + event.magnification))
-        viewport.zoom(by: factor, around: point)
+    func setZoom(_ newZoom: Float) {
+        let center = session.viewport.viewportSize * 0.5
+        let factor = newZoom / max(session.viewport.zoom, 1e-4)
+        session.viewport.zoom(by: factor, around: center)
         notifyViewportChanged()
     }
 
-    override func scrollWheel(with event: NSEvent) {
-        let scale = Float(window?.backingScaleFactor ?? 1.0)
-        if event.modifierFlags.contains(.option) {
-            let point = backingPoint(from: event)
-            let delta = Float(event.scrollingDeltaY)
-            let factor = exp(delta * 0.01)
-            viewport.zoom(by: factor, around: point)
-        } else {
-            let multiplier: Float = event.hasPreciseScrollingDeltas ? scale : (scale * 12.0)
-            let dx = Float(event.scrollingDeltaX) * multiplier
-            let dy = Float(event.scrollingDeltaY) * multiplier
-            viewport.translate(by: SIMD2<Float>(dx, dy))
-        }
-        notifyViewportChanged()
-    }
+    // MARK: - Keyboard shortcuts
 
     override func keyDown(with event: NSEvent) {
-        if event.keyCode == 49 { // Space
+        if event.keyCode == 49 { // Space -> temporary Hand
             if !isSpacePressed {
                 isSpacePressed = true
                 NSCursor.openHand.push()
             }
             return
         }
+        if event.keyCode == 48 { // Tab -> toggle palettes
+            onTogglePalettes?()
+            return
+        }
+        if event.keyCode == 51 || event.keyCode == 117 { // Backspace / Delete -> clear selection
+            session.clearSelectionPixels()
+            return
+        }
+        if event.keyCode == 36 || event.keyCode == 76 { // Return / Enter -> finish polygon lasso
+            finishPolygonLasso()
+            return
+        }
+        if event.keyCode == 53 { // Escape -> cancel polygon lasso or deselect
+            if !polygonPoints.isEmpty {
+                polygonPoints.removeAll()
+                refreshSelectionOverlay()
+            } else {
+                session.deselect()
+            }
+            return
+        }
+
+        // Single-key shortcuts (only without Cmd/Ctrl/Option)
+        if event.modifierFlags.intersection([.command, .control, .option]).isEmpty,
+           let chars = event.charactersIgnoringModifiers, !chars.isEmpty {
+            switch chars.uppercased() {
+            case "X":
+                session.swapColors()
+                return
+            case "D":
+                session.resetColors()
+                return
+            case "[":
+                session.adjustBrushSize(delta: -5)
+                return
+            case "]":
+                session.adjustBrushSize(delta: 5)
+                return
+            default:
+                if let tool = EditorTool.fromKey(chars) {
+                    polygonPoints.removeAll()
+                    session.activeTool = tool
+                    refreshSelectionOverlay()
+                    return
+                }
+            }
+        }
+
         super.keyDown(with: event)
     }
 
     override func keyUp(with event: NSEvent) {
-        if event.keyCode == 49 { // Space
+        if event.keyCode == 49 {
             if isSpacePressed {
                 isSpacePressed = false
                 if isPanning {
@@ -167,108 +241,344 @@ final class CanvasView: MTKView, MTKViewDelegate {
         super.keyUp(with: event)
     }
 
+    // MARK: - Mouse & Trackpad Input
+
+    override func mouseMoved(with event: NSEvent) {
+        session.cursorDocPoint = documentPoint(from: event)
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        session.cursorDocPoint = nil
+    }
+
+    override func magnify(with event: NSEvent) {
+        let point = backingPoint(from: event)
+        let factor = Float(max(0.1, 1.0 + event.magnification))
+        session.viewport.zoom(by: factor, around: point)
+        notifyViewportChanged()
+    }
+
+    override func scrollWheel(with event: NSEvent) {
+        let scale = Float(window?.backingScaleFactor ?? 1.0)
+        if event.modifierFlags.contains(.option) {
+            let point = backingPoint(from: event)
+            let delta = Float(event.scrollingDeltaY)
+            session.viewport.zoom(by: exp(delta * 0.01), around: point)
+        } else {
+            let multiplier: Float = event.hasPreciseScrollingDeltas ? scale : (scale * 12.0)
+            session.viewport.translate(by: SIMD2<Float>(Float(event.scrollingDeltaX) * multiplier, Float(event.scrollingDeltaY) * multiplier))
+        }
+        notifyViewportChanged()
+    }
+
     override func mouseDown(with event: NSEvent) {
+        handlePointerDown(event: event, isRightClick: false)
+    }
+
+    override func rightMouseDown(with event: NSEvent) {
+        handlePointerDown(event: event, isRightClick: true)
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        handlePointerDragged(event: event)
+    }
+
+    override func rightMouseDragged(with event: NSEvent) {
+        handlePointerDragged(event: event)
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        handlePointerUp(event: event)
+    }
+
+    override func rightMouseUp(with event: NSEvent) {
+        handlePointerUp(event: event)
+    }
+
+    private func handlePointerDown(event: NSEvent, isRightClick: Bool) {
         window?.makeFirstResponder(self)
-        if isSpacePressed {
+        let docPt = documentPoint(from: event)
+        session.cursorDocPoint = docPt
+
+        if isSpacePressed || session.activeTool == .hand {
             isPanning = true
             lastDragLocation = convert(event.locationInWindow, from: nil)
             NSCursor.closedHand.push()
             return
         }
 
-        let docPt = documentPoint(from: event)
-        do {
-            let (session, dirty) = try brushEngine.beginStroke(
-                at: docPt,
-                layerID: activeLayerID,
-                settings: brushSettings,
-                document: &document,
-                pool: tilePool
-            )
-            activeStroke = session
-            if !dirty.isEmpty {
-                compositor.invalidate(coords: dirty)
-                needsDisplay = true
+        switch session.activeTool {
+        case .zoom:
+            let point = backingPoint(from: event)
+            let zoomOutFlag = event.modifierFlags.contains(.option) || isRightClick
+            session.viewport.zoom(by: zoomOutFlag ? (1.0 / 1.35) : 1.35, around: point)
+            notifyViewportChanged()
+
+        case .brush, .eraser:
+            let settings = session.currentBrushSettings(useBackground: isRightClick)
+            do {
+                let (strokeSession, dirty) = try session.brushEngine.beginStroke(
+                    at: docPt,
+                    layerID: session.activeLayerID,
+                    settings: settings,
+                    document: &session.document,
+                    pool: session.tilePool
+                )
+                activeStroke = strokeSession
+                if !dirty.isEmpty {
+                    session.compositor.invalidate(coords: dirty)
+                    needsDisplay = true
+                }
+            } catch {
+                NSLog("Brush beginStroke failed: \(error)")
             }
-        } catch {
-            NSLog("Brush beginStroke failed: \(error)")
+
+        case .eyedropper:
+            let sampled = RasterOperations.sampleColor(
+                x: Int(floor(docPt.x)),
+                y: Int(floor(docPt.y)),
+                document: session.document,
+                compositor: session.compositor,
+                pool: session.tilePool
+            )
+            if isRightClick || event.modifierFlags.contains(.option) {
+                session.backgroundColor = sampled
+            } else {
+                session.foregroundColor = sampled
+            }
+
+        case .fill:
+            let fillColor = isRightClick ? session.backgroundColor : session.foregroundColor
+            if let cmd = RasterOperations.floodFill(
+                seedX: Int(floor(docPt.x)),
+                seedY: Int(floor(docPt.y)),
+                fillColor: fillColor,
+                tolerance: session.fillTolerance,
+                layerID: session.activeLayerID,
+                selection: session.selectionMask,
+                document: session.document,
+                pool: session.tilePool
+            ) {
+                session.execute(cmd)
+            }
+
+        case .magicWand:
+            let mask = RasterOperations.magicWand(
+                seedX: Int(floor(docPt.x)),
+                seedY: Int(floor(docPt.y)),
+                tolerance: session.fillTolerance,
+                layerID: session.activeLayerID,
+                mode: session.selectionMode,
+                existing: session.selectionMask,
+                document: session.document,
+                pool: session.tilePool
+            )
+            session.selectionMask = mask.isEmpty ? nil : mask
+            refreshSelectionOverlay()
+
+        case .selectRect, .selectEllipse, .crop, .move:
+            dragStartDoc = docPt
+            dragCurrentDoc = docPt
+            refreshSelectionOverlay()
+
+        case .lasso:
+            lassoPoints = [(docPt.x, docPt.y)]
+            refreshSelectionOverlay()
+
+        case .polygonLasso:
+            if event.clickCount >= 2 && polygonPoints.count >= 3 {
+                finishPolygonLasso()
+            } else {
+                polygonPoints.append((docPt.x, docPt.y))
+                refreshSelectionOverlay()
+            }
+
+        case .hand:
+            break
         }
     }
 
-    override func mouseDragged(with event: NSEvent) {
+    private func handlePointerDragged(event: NSEvent) {
+        let docPt = documentPoint(from: event)
+        session.cursorDocPoint = docPt
+
         if isPanning {
             let current = convert(event.locationInWindow, from: nil)
             let scale = Float(window?.backingScaleFactor ?? 1.0)
             let dx = Float(current.x - lastDragLocation.x) * scale
             let dy = Float(-(current.y - lastDragLocation.y)) * scale
             lastDragLocation = current
-            viewport.translate(by: SIMD2<Float>(dx, dy))
+            session.viewport.translate(by: SIMD2<Float>(dx, dy))
             notifyViewportChanged()
             return
         }
 
-        if let session = activeStroke {
-            let docPt = documentPoint(from: event)
+        if let stroke = activeStroke {
             do {
-                let dirty = try brushEngine.continueStroke(
-                    session: session,
+                let dirty = try session.brushEngine.continueStroke(
+                    session: stroke,
                     to: docPt,
-                    document: &document,
-                    pool: tilePool
+                    document: &session.document,
+                    pool: session.tilePool
                 )
                 if !dirty.isEmpty {
-                    compositor.invalidate(coords: dirty)
+                    session.compositor.invalidate(coords: dirty)
                     needsDisplay = true
                 }
             } catch {
                 NSLog("Brush continueStroke failed: \(error)")
             }
+            return
+        }
+
+        switch session.activeTool {
+        case .selectRect, .selectEllipse, .crop, .move:
+            dragCurrentDoc = docPt
+            refreshSelectionOverlay()
+        case .lasso:
+            lassoPoints.append((docPt.x, docPt.y))
+            refreshSelectionOverlay()
+        default:
+            break
         }
     }
 
-    override func mouseUp(with event: NSEvent) {
+    private func handlePointerUp(event: NSEvent) {
         if isPanning {
             isPanning = false
             NSCursor.pop()
             return
         }
 
-        if let session = activeStroke {
+        if let stroke = activeStroke {
             activeStroke = nil
-            let cmd = brushEngine.endStroke(session: session)
-            history.recordApplied(cmd, store: tilePool)
+            let cmd = session.brushEngine.endStroke(session: stroke)
+            session.recordInteractiveCommand(cmd, dirtyCoords: cmd.touchedCoords)
+            return
         }
+
+        if let start = dragStartDoc, let end = dragCurrentDoc {
+            dragStartDoc = nil
+            dragCurrentDoc = nil
+
+            switch session.activeTool {
+            case .selectRect, .selectEllipse:
+                let rect = makeIntRect(from: start, to: end)
+                if !rect.isEmpty {
+                    var mask = session.selectionMask ?? SelectionMask(size: session.document.size)
+                    if session.activeTool == .selectRect {
+                        mask.selectRect(rect, mode: session.selectionMode)
+                    } else {
+                        mask.selectEllipse(rect, mode: session.selectionMode)
+                    }
+                    if session.selectionFeather > 0 {
+                        mask.feather(radius: session.selectionFeather)
+                    }
+                    session.selectionMask = mask.isEmpty ? nil : mask
+                }
+            case .crop:
+                let rect = makeIntRect(from: start, to: end)
+                if rect.width >= 4 && rect.height >= 4 {
+                    session.applyTransform(.crop(rect))
+                }
+            case .move:
+                let dx = Int(round(end.x - start.x))
+                let dy = Int(round(end.y - start.y))
+                if let cmd = RasterOperations.translateLayer(
+                    layerID: session.activeLayerID,
+                    dx: dx,
+                    dy: dy,
+                    document: session.document,
+                    pool: session.tilePool
+                ) {
+                    session.execute(cmd)
+                }
+            default:
+                break
+            }
+            refreshSelectionOverlay()
+        }
+
+        if !lassoPoints.isEmpty {
+            let pts = lassoPoints
+            lassoPoints.removeAll()
+            if pts.count >= 3 {
+                var mask = session.selectionMask ?? SelectionMask(size: session.document.size)
+                mask.selectPolygon(pts, mode: session.selectionMode)
+                if session.selectionFeather > 0 {
+                    mask.feather(radius: session.selectionFeather)
+                }
+                session.selectionMask = mask.isEmpty ? nil : mask
+            }
+            refreshSelectionOverlay()
+        }
+    }
+
+    private func finishPolygonLasso() {
+        guard polygonPoints.count >= 3 else {
+            polygonPoints.removeAll()
+            refreshSelectionOverlay()
+            return
+        }
+        let pts = polygonPoints
+        polygonPoints.removeAll()
+        var mask = session.selectionMask ?? SelectionMask(size: session.document.size)
+        mask.selectPolygon(pts, mode: session.selectionMode)
+        if session.selectionFeather > 0 {
+            mask.feather(radius: session.selectionFeather)
+        }
+        session.selectionMask = mask.isEmpty ? nil : mask
+        refreshSelectionOverlay()
+    }
+
+    // MARK: - Drag and Drop
+
+    override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
+        .copy
+    }
+
+    override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
+        let pb = sender.draggingPasteboard
+        if let urls = pb.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL],
+           !urls.isEmpty {
+            onOpenDroppedFiles?(urls)
+            return true
+        }
+        return false
     }
 
     // MARK: - MTKViewDelegate
 
     func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {
         guard size.width > 0 && size.height > 0 else { return }
-        viewport.viewportSize = SIMD2<Float>(Float(size.width), Float(size.height))
+        session.viewport.viewportSize = SIMD2<Float>(Float(size.width), Float(size.height))
         if !hasFittedInitialViewport {
-            viewport.fitToViewport(padding: 48)
+            session.viewport.fitToViewport(padding: 48)
             hasFittedInitialViewport = true
+            session.onTitleNeedsUpdate?()
         }
+        refreshSelectionOverlay()
         needsDisplay = true
     }
 
     func draw(in view: MTKView) {
         guard let drawable = currentDrawable,
               let passDescriptor = currentRenderPassDescriptor,
-              let commandBuffer = tilePool.commandQueue.makeCommandBuffer() else {
+              let commandBuffer = session.tilePool.commandQueue.makeCommandBuffer() else {
             return
         }
 
         if !hasFittedInitialViewport && drawableSize.width > 0 && drawableSize.height > 0 {
-            viewport.viewportSize = SIMD2<Float>(Float(drawableSize.width), Float(drawableSize.height))
-            viewport.fitToViewport(padding: 48)
+            session.viewport.viewportSize = SIMD2<Float>(Float(drawableSize.width), Float(drawableSize.height))
+            session.viewport.fitToViewport(padding: 48)
             hasFittedInitialViewport = true
+            session.onTitleNeedsUpdate?()
         }
 
-        compositor.render(
-            document: document,
-            pool: tilePool,
-            viewport: viewport,
+        session.compositor.render(
+            document: session.document,
+            pool: session.tilePool,
+            viewport: session.viewport,
             renderPassDescriptor: passDescriptor,
             commandBuffer: commandBuffer
         )
@@ -277,22 +587,48 @@ final class CanvasView: MTKView, MTKViewDelegate {
         commandBuffer.commit()
     }
 
-    // MARK: - Coordinate conversion
+    // MARK: - Coordinate Conversion
 
     func backingPoint(from event: NSEvent) -> SIMD2<Float> {
         let local = convert(event.locationInWindow, from: nil)
         let scale = Float(window?.backingScaleFactor ?? 1.0)
-        let x = Float(local.x) * scale
-        let y = Float(bounds.height - local.y) * scale
-        return SIMD2<Float>(x, y)
+        return SIMD2<Float>(Float(local.x) * scale, Float(bounds.height - local.y) * scale)
     }
 
     func documentPoint(from event: NSEvent) -> SIMD2<Float> {
-        viewport.viewToDocument(backingPoint(from: event))
+        session.viewport.viewToDocument(backingPoint(from: event))
+    }
+
+    private func viewPoint(fromDoc docPt: SIMD2<Float>) -> CGPoint {
+        let backing = session.viewport.documentToView(docPt)
+        let scale = CGFloat(window?.backingScaleFactor ?? 1.0)
+        let x = CGFloat(backing.x) / scale
+        let y = bounds.height - (CGFloat(backing.y) / scale)
+        return CGPoint(x: x, y: y)
+    }
+
+    private func viewRect(fromDoc p0: SIMD2<Float>, toDoc p1: SIMD2<Float>) -> CGRect {
+        let a = viewPoint(fromDoc: p0)
+        let b = viewPoint(fromDoc: p1)
+        return CGRect(
+            x: min(a.x, b.x),
+            y: min(a.y, b.y),
+            width: abs(b.x - a.x),
+            height: abs(b.y - a.y)
+        )
+    }
+
+    private func makeIntRect(from a: SIMD2<Float>, to b: SIMD2<Float>) -> IntRect {
+        let x0 = max(0, Int(floor(min(a.x, b.x))))
+        let y0 = max(0, Int(floor(min(a.y, b.y))))
+        let x1 = min(session.document.size.width, Int(ceil(max(a.x, b.x))))
+        let y1 = min(session.document.size.height, Int(ceil(max(a.y, b.y))))
+        return IntRect(x: x0, y: y0, width: max(0, x1 - x0), height: max(0, y1 - y0))
     }
 
     private func notifyViewportChanged() {
+        refreshSelectionOverlay()
         needsDisplay = true
-        onViewportChanged?(viewport)
+        session.onTitleNeedsUpdate?()
     }
 }
