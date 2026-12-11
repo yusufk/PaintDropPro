@@ -12,7 +12,7 @@ universal:
 	lipo -archs build/Build/Products/Release/PaintDropPro.app/Contents/MacOS/PaintDropPro
 
 dmg: universal
-	./scripts/package-dmg.sh 0.1.0
+	./scripts/package-dmg.sh 0.1.1
 
 test:
 	swift test
