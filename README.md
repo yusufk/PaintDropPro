@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="docs/logo.png" width="160" alt="PaintDrop Pro Logo" />
+</p>
+
 # PaintDrop Pro
 
 A native macOS layered image editor inspired by the Jasc Paint Shop Pro (v7 to v9) workspace: a clean, fixed screen layout, fast tiled Metal rendering, raster and vector layers in one document, photo correction tools, scripting, and a local-first AI companion that edits through the same undoable command stack as you.
