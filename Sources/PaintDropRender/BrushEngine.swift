@@ -173,28 +173,53 @@ public final class BrushEngine: @unchecked Sendable {
         to docPoint: SIMD2<Float>,
         document: inout Document,
         pool: TileTexturePool,
+        commandBuffer: MTLCommandBuffer? = nil,
         waitForGPU: Bool = false
     ) throws -> [TileCoord] {
-        guard let prev = session.lastPoint else {
-            session.lastPoint = docPoint
-            return try stampDabs([docPoint], session: session, document: &document, pool: pool, waitForGPU: waitForGPU)
-        }
+        try continueStroke(
+            session: session,
+            points: [docPoint],
+            document: &document,
+            pool: pool,
+            commandBuffer: commandBuffer,
+            waitForGPU: waitForGPU
+        )
+    }
 
-        let delta = docPoint - prev
-        let dist = length(delta)
+    /// Batches multiple pointer samples into one GPU pass with midpoint smoothing.
+    public func continueStroke(
+        session: StrokeSession,
+        points rawPoints: [SIMD2<Float>],
+        document: inout Document,
+        pool: TileTexturePool,
+        commandBuffer: MTLCommandBuffer? = nil,
+        waitForGPU: Bool = false
+    ) throws -> [TileCoord] {
+        guard !rawPoints.isEmpty else { return [] }
         let step = max(1.0, session.settings.diameter * session.settings.spacing)
-
-        guard dist > 0.0001 else { return [] }
-
-        let dir = delta / dist
         var dabsToStamp: [SIMD2<Float>] = []
-        var traveled = step - session.residualDistance
-        while traveled <= dist {
-            dabsToStamp.append(prev + dir * traveled)
-            traveled += step
+        dabsToStamp.reserveCapacity(rawPoints.count * 4)
+
+        for docPoint in rawPoints {
+            guard let prev = session.lastPoint else {
+                session.lastPoint = docPoint
+                dabsToStamp.append(docPoint)
+                continue
+            }
+
+            let delta = docPoint - prev
+            let dist = length(delta)
+            guard dist > 0.0001 else { continue }
+
+            let dir = delta / dist
+            var traveled = step - session.residualDistance
+            while traveled <= dist {
+                dabsToStamp.append(prev + dir * traveled)
+                traveled += step
+            }
+            session.residualDistance = dist - (traveled - step)
+            session.lastPoint = docPoint
         }
-        session.residualDistance = dist - (traveled - step)
-        session.lastPoint = docPoint
 
         guard !dabsToStamp.isEmpty else { return [] }
         return try stampDabs(
@@ -202,6 +227,7 @@ public final class BrushEngine: @unchecked Sendable {
             session: session,
             document: &document,
             pool: pool,
+            externalCommandBuffer: commandBuffer,
             waitForGPU: waitForGPU
         )
     }
@@ -224,6 +250,7 @@ public final class BrushEngine: @unchecked Sendable {
         session: StrokeSession,
         document: inout Document,
         pool: TileTexturePool,
+        externalCommandBuffer: MTLCommandBuffer? = nil,
         waitForGPU: Bool
     ) throws -> [TileCoord] {
         guard !points.isEmpty else { return [] }
@@ -304,7 +331,8 @@ public final class BrushEngine: @unchecked Sendable {
             layer.kind = .raster(tileStore)
         }
 
-        guard let cmdBuf = commandQueue.makeCommandBuffer() else { return [] }
+        let ownsCommandBuffer = (externalCommandBuffer == nil)
+        guard let cmdBuf = externalCommandBuffer ?? commandQueue.makeCommandBuffer() else { return [] }
 
         let activePipeline = session.settings.isEraser ? erasePipeline : dabPipeline
 
@@ -330,9 +358,11 @@ public final class BrushEngine: @unchecked Sendable {
             enc.endEncoding()
         }
 
-        cmdBuf.commit()
-        if waitForGPU {
-            cmdBuf.waitUntilCompleted()
+        if ownsCommandBuffer {
+            cmdBuf.commit()
+            if waitForGPU {
+                cmdBuf.waitUntilCompleted()
+            }
         }
 
         return Array(dabsByTile.keys)

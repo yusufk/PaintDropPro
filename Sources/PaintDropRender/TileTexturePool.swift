@@ -62,7 +62,19 @@ public final class TileTexturePool: TileStorage, @unchecked Sendable {
 
     public func allocateEmptyTile() -> TileID {
         let texture = acquireTexture()
-        uploadBytes(zeroTileBytes, to: texture)
+        // Clear via fast GPU render pass loadAction = .clear instead of 512 KB CPU upload
+        let pass = MTLRenderPassDescriptor()
+        pass.colorAttachments[0].texture = texture
+        pass.colorAttachments[0].loadAction = .clear
+        pass.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 0)
+        pass.colorAttachments[0].storeAction = .store
+        if let cmdBuf = commandQueue.makeCommandBuffer(),
+           let enc = cmdBuf.makeRenderCommandEncoder(descriptor: pass) {
+            enc.endEncoding()
+            cmdBuf.commit()
+        } else {
+            uploadBytes(zeroTileBytes, to: texture)
+        }
         let id = TileID()
         lock.lock()
         activeTextures[id] = texture
@@ -105,7 +117,13 @@ public final class TileTexturePool: TileStorage, @unchecked Sendable {
     }
 
     /// GPU-to-GPU blit copy of a tile for fast copy-on-write undo snapshots.
+    /// Non-blocking by default: Metal guarantees FIFO execution on the same command queue,
+    /// so subsequent brush draws and compositor passes see the copied pixels with zero CPU stall.
     public func cloneTile(_ id: TileID) -> TileID? {
+        cloneTile(id, waitForGPU: false)
+    }
+
+    public func cloneTile(_ id: TileID, waitForGPU: Bool) -> TileID? {
         guard let source = texture(for: id) else { return nil }
         let dest = acquireTexture()
         if let cmdBuf = commandQueue.makeCommandBuffer(),
@@ -123,7 +141,9 @@ public final class TileTexturePool: TileStorage, @unchecked Sendable {
             )
             blit.endEncoding()
             cmdBuf.commit()
-            cmdBuf.waitUntilCompleted()
+            if waitForGPU {
+                cmdBuf.waitUntilCompleted()
+            }
         }
         let newID = TileID()
         lock.lock()
@@ -156,11 +176,12 @@ public final class TileTexturePool: TileStorage, @unchecked Sendable {
 
     public func readTileData(_ id: TileID) -> Data? {
         guard let tex = texture(for: id) else { return nil }
-        if storageMode == .managed,
-           let cmdBuf = commandQueue.makeCommandBuffer(),
-           let blit = cmdBuf.makeBlitCommandEncoder() {
-            blit.synchronize(resource: tex)
-            blit.endEncoding()
+        // Ensure any in-flight GPU blits or brush strokes on this queue finish before CPU readback.
+        if let cmdBuf = commandQueue.makeCommandBuffer() {
+            if storageMode == .managed, let blit = cmdBuf.makeBlitCommandEncoder() {
+                blit.synchronize(resource: tex)
+                blit.endEncoding()
+            }
             cmdBuf.commit()
             cmdBuf.waitUntilCompleted()
         }
@@ -176,16 +197,12 @@ public final class TileTexturePool: TileStorage, @unchecked Sendable {
 
     public func writeTileData(_ id: TileID, data: Data) {
         precondition(data.count == TileConstants.bytesPerTile, "Tile data must be \(TileConstants.bytesPerTile) bytes")
-        let tex: MTLTexture
-        if let existing = texture(for: id) {
-            tex = existing
-        } else {
-            tex = acquireTexture()
-            lock.lock()
-            activeTextures[id] = tex
-            lock.unlock()
-        }
+        // Acquire a fresh texture so CPU replaceRegion never races with an in-flight GPU clear/blit on the old texture.
+        let tex = acquireTexture()
         uploadBytes(data, to: tex)
+        lock.lock()
+        activeTextures[id] = tex
+        lock.unlock()
     }
 
     public func estimatedMemoryBytes(for id: TileID) -> Int {

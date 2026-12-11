@@ -153,6 +153,7 @@ struct ToolOptionsBarView: View {
 
 struct RightPalettesView: View {
     @ObservedObject var session: DocumentSession
+    @ObservedObject var hud: CursorHUDState
     var onZoomFit: () -> Void
     var onZoomActual: () -> Void
     var onZoomChanged: (Float) -> Void
@@ -445,12 +446,12 @@ struct RightPalettesView: View {
             HStack(spacing: 6) {
                 Slider(
                     value: Binding(
-                        get: { Double(session.viewport.zoom) },
+                        get: { Double(hud.zoomPercent) / 100.0 },
                         set: { onZoomChanged(Float($0)) }
                     ),
                     in: 0.1...4.0
                 )
-                Text("\(Int(round(session.viewport.zoom * 100)))%")
+                Text("\(hud.zoomPercent)%")
                     .font(.system(size: 11))
                     .monospacedDigit()
                     .frame(width: 42, alignment: .trailing)
@@ -486,10 +487,11 @@ private extension View {
 
 struct StatusBarView: View {
     @ObservedObject var session: DocumentSession
+    @ObservedObject var hud: CursorHUDState
 
     var body: some View {
         HStack(spacing: 14) {
-            if let pt = session.cursorDocPoint {
+            if let pt = hud.cursorDocPoint {
                 Text("X: \(Int(pt.x))  Y: \(Int(pt.y))")
                     .monospacedDigit()
                     .frame(width: 115, alignment: .leading)
@@ -501,7 +503,7 @@ struct StatusBarView: View {
 
             Divider().frame(height: 12)
 
-            Text("\(Int(round(session.viewport.zoom * 100)))%")
+            Text("\(hud.zoomPercent)%")
                 .monospacedDigit()
                 .frame(width: 48, alignment: .leading)
 

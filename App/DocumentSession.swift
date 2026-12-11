@@ -5,6 +5,14 @@ import PaintDropRender
 import SwiftUI
 import simd
 
+/// Separate lightweight observable for high-frequency cursor and zoom updates
+/// so mouse movement only refreshes the bottom status bar and never re-renders the palettes.
+@MainActor
+final class CursorHUDState: ObservableObject {
+    @Published var cursorDocPoint: SIMD2<Float>?
+    @Published var zoomPercent: Int = 100
+}
+
 @MainActor
 final class DocumentSession: ObservableObject {
     @Published var document: Document
@@ -12,6 +20,7 @@ final class DocumentSession: ObservableObject {
     let compositor: TileCompositor
     let brushEngine: BrushEngine
     let history: History
+    let hud = CursorHUDState()
 
     @Published var activeLayerID: UUID
     @Published var activeTool: EditorTool = .brush
@@ -29,8 +38,14 @@ final class DocumentSession: ObservableObject {
 
     // Selection & viewport state
     @Published var selectionMask: SelectionMask?
-    @Published var viewport: ViewportTransform
-    @Published var cursorDocPoint: SIMD2<Float>?
+    var viewport: ViewportTransform {
+        didSet {
+            let pct = Int(round(viewport.zoom * 100))
+            if hud.zoomPercent != pct {
+                hud.zoomPercent = pct
+            }
+        }
+    }
 
     // Document file state
     @Published var fileURL: URL?

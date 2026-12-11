@@ -20,6 +20,8 @@ final class CanvasView: MTKView, MTKViewDelegate {
 
     // Tool drag state
     private var activeStroke: BrushEngine.StrokeSession?
+    private var pendingStrokePoints: [SIMD2<Float>] = []
+    private var lastHUDUpdateTime: CFTimeInterval = 0
     private var dragStartDoc: SIMD2<Float>?
     private var dragCurrentDoc: SIMD2<Float>?
     private var lassoPoints: [(Float, Float)] = []
@@ -244,11 +246,31 @@ final class CanvasView: MTKView, MTKViewDelegate {
     // MARK: - Mouse & Trackpad Input
 
     override func mouseMoved(with event: NSEvent) {
-        session.cursorDocPoint = documentPoint(from: event)
+        updateCursorHUD(documentPoint(from: event), force: false)
     }
 
     override func mouseExited(with event: NSEvent) {
-        session.cursorDocPoint = nil
+        session.hud.cursorDocPoint = nil
+    }
+
+    private func updateCursorHUD(_ pt: SIMD2<Float>, force: Bool) {
+        let now = CACurrentMediaTime()
+        if force || (now - lastHUDUpdateTime) >= (1.0 / 30.0) {
+            lastHUDUpdateTime = now
+            session.hud.cursorDocPoint = pt
+        }
+    }
+
+    private func setInteractiveDisplayLoop(_ active: Bool) {
+        if active {
+            preferredFramesPerSecond = 60
+            enableSetNeedsDisplay = false
+            isPaused = false
+        } else {
+            isPaused = true
+            enableSetNeedsDisplay = true
+            needsDisplay = true
+        }
     }
 
     override func magnify(with event: NSEvent) {
@@ -298,7 +320,7 @@ final class CanvasView: MTKView, MTKViewDelegate {
     private func handlePointerDown(event: NSEvent, isRightClick: Bool) {
         window?.makeFirstResponder(self)
         let docPt = documentPoint(from: event)
-        session.cursorDocPoint = docPt
+        updateCursorHUD(docPt, force: true)
 
         if isSpacePressed || session.activeTool == .hand {
             isPanning = true
@@ -325,10 +347,11 @@ final class CanvasView: MTKView, MTKViewDelegate {
                     pool: session.tilePool
                 )
                 activeStroke = strokeSession
+                pendingStrokePoints.removeAll(keepingCapacity: true)
                 if !dirty.isEmpty {
                     session.compositor.invalidate(coords: dirty)
-                    needsDisplay = true
                 }
+                setInteractiveDisplayLoop(true)
             } catch {
                 NSLog("Brush beginStroke failed: \(error)")
             }
@@ -400,7 +423,7 @@ final class CanvasView: MTKView, MTKViewDelegate {
 
     private func handlePointerDragged(event: NSEvent) {
         let docPt = documentPoint(from: event)
-        session.cursorDocPoint = docPt
+        updateCursorHUD(docPt, force: false)
 
         if isPanning {
             let current = convert(event.locationInWindow, from: nil)
@@ -413,21 +436,8 @@ final class CanvasView: MTKView, MTKViewDelegate {
             return
         }
 
-        if let stroke = activeStroke {
-            do {
-                let dirty = try session.brushEngine.continueStroke(
-                    session: stroke,
-                    to: docPt,
-                    document: &session.document,
-                    pool: session.tilePool
-                )
-                if !dirty.isEmpty {
-                    session.compositor.invalidate(coords: dirty)
-                    needsDisplay = true
-                }
-            } catch {
-                NSLog("Brush continueStroke failed: \(error)")
-            }
+        if activeStroke != nil {
+            pendingStrokePoints.append(docPt)
             return
         }
 
@@ -451,7 +461,20 @@ final class CanvasView: MTKView, MTKViewDelegate {
         }
 
         if let stroke = activeStroke {
+            if !pendingStrokePoints.isEmpty {
+                let pts = pendingStrokePoints
+                pendingStrokePoints.removeAll(keepingCapacity: true)
+                if let dirty = try? session.brushEngine.continueStroke(
+                    session: stroke,
+                    points: pts,
+                    document: &session.document,
+                    pool: session.tilePool
+                ), !dirty.isEmpty {
+                    session.compositor.invalidate(coords: dirty)
+                }
+            }
             activeStroke = nil
+            setInteractiveDisplayLoop(false)
             let cmd = session.brushEngine.endStroke(session: stroke)
             session.recordInteractiveCommand(cmd, dirtyCoords: cmd.touchedCoords)
             return
@@ -573,6 +596,21 @@ final class CanvasView: MTKView, MTKViewDelegate {
             session.viewport.fitToViewport(padding: 48)
             hasFittedInitialViewport = true
             session.onTitleNeedsUpdate?()
+        }
+
+        // Flush any queued brush points into the same GPU command buffer as compositing + present
+        if let stroke = activeStroke, !pendingStrokePoints.isEmpty {
+            let pts = pendingStrokePoints
+            pendingStrokePoints.removeAll(keepingCapacity: true)
+            if let dirty = try? session.brushEngine.continueStroke(
+                session: stroke,
+                points: pts,
+                document: &session.document,
+                pool: session.tilePool,
+                commandBuffer: commandBuffer
+            ), !dirty.isEmpty {
+                session.compositor.invalidate(coords: dirty)
+            }
         }
 
         session.compositor.render(

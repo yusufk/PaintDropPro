@@ -81,6 +81,7 @@ final class EditorWindowController: NSWindowController {
         let palettes = NSHostingView(
             rootView: RightPalettesView(
                 session: session,
+                hud: session.hud,
                 onZoomFit: { [weak self] in self?.canvasView.fitToWindow(nil) },
                 onZoomActual: { [weak self] in self?.canvasView.actualPixels(nil) },
                 onZoomChanged: { [weak self] z in self?.canvasView.setZoom(z) }
@@ -91,7 +92,7 @@ final class EditorWindowController: NSWindowController {
 
         // Bottom Status Bar
         let bottomSeparator = makeSeparator(horizontal: true)
-        let statusBar = NSHostingView(rootView: StatusBarView(session: session))
+        let statusBar = NSHostingView(rootView: StatusBarView(session: session, hud: session.hud))
         statusBar.translatesAutoresizingMaskIntoConstraints = false
 
         for sub in [optionsBar, topSeparator, toolStrip, leftSeparator, canvasView, rightSeparator, palettes, bottomSeparator, statusBar] {
