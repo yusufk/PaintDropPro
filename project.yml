@@ -31,7 +31,7 @@ targets:
         SWIFT_VERSION: "6.0"
         CODE_SIGN_IDENTITY: "-"
         CODE_SIGNING_REQUIRED: NO
-        MARKETING_VERSION: "0.0.1"
+        MARKETING_VERSION: "0.1.0"
         CURRENT_PROJECT_VERSION: "1"
         ARCHS: "x86_64 arm64"
         ONLY_ACTIVE_ARCH: NO

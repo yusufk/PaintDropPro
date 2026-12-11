@@ -1,0 +1,81 @@
+name: Release PaintDrop Pro
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: macos-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate Xcode project
+        run: xcodegen generate
+
+      - name: Run unit tests
+        run: swift test
+
+      - name: Extract version from tag
+        id: version
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          VERSION="${TAG#v}"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+
+      - name: Build universal Release binary (x86_64 + arm64)
+        run: |
+          xcodebuild \
+            -project PaintDropPro.xcodeproj \
+            -scheme PaintDropPro \
+            -configuration Release \
+            ARCHS="x86_64 arm64" \
+            ONLY_ACTIVE_ARCH=NO \
+            CODE_SIGN_IDENTITY="-" \
+            MARKETING_VERSION="${{ steps.version.outputs.version }}" \
+            -derivedDataPath build \
+            clean build
+
+      - name: Verify universal architectures
+        run: |
+          ARCHS=$(lipo -archs build/Build/Products/Release/PaintDropPro.app/Contents/MacOS/PaintDropPro)
+          echo "Architectures: $ARCHS"
+          echo "$ARCHS" | grep -q "x86_64"
+          echo "$ARCHS" | grep -q "arm64"
+
+      - name: Package DMG and compute SHA256
+        id: dmg
+        run: |
+          VERSION="${{ steps.version.outputs.version }}"
+          DMG_NAME="PaintDropPro-${VERSION}.dmg"
+          ./scripts/package-dmg.sh "$VERSION"
+          SHA256=$(shasum -a 256 "$DMG_NAME" | awk '{print $1}')
+          echo "dmg=${DMG_NAME}" >> "$GITHUB_OUTPUT"
+          echo "sha256=${SHA256}" >> "$GITHUB_OUTPUT"
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: ${{ steps.dmg.outputs.dmg }}
+          generate_release_notes: true
+
+      - name: Print Homebrew Cask update info
+        run: |
+          {
+            echo "## Homebrew Cask Update (\`yusufk/homebrew-tap\`)"
+            echo ""
+            echo "- **Version:** \`${{ steps.version.outputs.version }}\`"
+            echo "- **DMG:** \`${{ steps.dmg.outputs.dmg }}\`"
+            echo "- **SHA256:** \`${{ steps.dmg.outputs.sha256 }}\`"
+            echo ""
+            echo "Update \`Casks/paintdrop-pro.rb\` in \`yusufk/homebrew-tap\` with these values."
+          } >> "$GITHUB_STEP_SUMMARY"
