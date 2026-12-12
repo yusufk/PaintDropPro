@@ -1,6 +1,6 @@
 cask "paintdrop-pro" do
-  version "0.1.1"
-  sha256 "45137527125bc6e2e0a2eb3c78f0d2dd653cbe695f116bdc1ed9167792e0178b"
+  version "0.1.2"
+  sha256 "ed2f72ff267707306b1eebf234a71e507a32c72362ec1eb3d516f8e462774e57"
 
   url "https://github.com/yusufk/PaintDropPro/releases/download/v#{version}/PaintDropPro-#{version}.dmg"
   name "PaintDrop Pro"
