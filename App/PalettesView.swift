@@ -1,6 +1,8 @@
+import AppKit
 import PaintDropCore
 import PaintDropRender
 import SwiftUI
+import UniformTypeIdentifiers
 
 // MARK: - Left Vertical Tool Strip
 
@@ -80,7 +82,32 @@ struct ToolOptionsBarView: View {
                 HStack(spacing: 6) {
                     Text("Spacing")
                     Slider(value: $session.brushSpacing, in: 0.05...1.0)
-                        .frame(width: 65)
+                        .frame(width: 55)
+                }
+                HStack(spacing: 6) {
+                    Text("Smooth")
+                    Slider(value: $session.brushSmoothing, in: 0...1)
+                        .frame(width: 60)
+                }
+                Toggle("Pressure", isOn: $session.pressureSensitivity)
+                    .toggleStyle(.checkbox)
+
+            case .freeTransform:
+                if let ft = session.freeTransform {
+                    let deg = Int(round(ft.rotationRadians * 180.0 / .pi))
+                    Text("Scale \(Int(round(ft.scaleX * 100)))% × \(Int(round(ft.scaleY * 100)))% · \(deg)°")
+                        .monospacedDigit()
+                        .foregroundStyle(.secondary)
+                    Button("Apply (Return)") {
+                        session.commitFreeTransform()
+                    }
+                    .keyboardShortcut(.return, modifiers: [])
+                    Button("Cancel (Esc)") {
+                        session.cancelFreeTransform()
+                    }
+                } else {
+                    Text("Active layer has no raster content to transform")
+                        .foregroundStyle(.secondary)
                 }
 
             case .fill, .magicWand:
@@ -492,6 +519,8 @@ struct RightPalettesView: View {
                 Button("Fit", action: onZoomFit)
                 Button("100%", action: onZoomActual)
                 Spacer()
+                DragOutPNGButton(session: session)
+                    .frame(width: 82, height: 20)
             }
             .font(.system(size: 11))
         }
@@ -550,6 +579,11 @@ struct StatusBarView: View {
 
             Spacer()
 
+            DragOutPNGButton(session: session)
+                .frame(width: 82, height: 18)
+
+            Divider().frame(height: 12)
+
             Text(session.activeTool.hint)
                 .foregroundStyle(.secondary)
                 .lineLimit(1)
@@ -558,6 +592,119 @@ struct StatusBarView: View {
         .padding(.horizontal, 12)
         .frame(height: 24)
         .background(.windowBackground)
+    }
+}
+
+// MARK: - Drag-Out PNG File Promise Handle
+
+struct DragOutPNGButton: NSViewRepresentable {
+    let session: DocumentSession
+
+    func makeNSView(context: Context) -> DragOutSourceNSView {
+        DragOutSourceNSView(session: session)
+    }
+
+    func updateNSView(_ nsView: DragOutSourceNSView, context: Context) {
+        nsView.session = session
+    }
+}
+
+@MainActor
+final class DragOutSourceNSView: NSView, NSDraggingSource, NSFilePromiseProviderDelegate {
+    var session: DocumentSession
+
+    init(session: DocumentSession) {
+        self.session = session
+        super.init(frame: .zero)
+        toolTip = "Drag onto Desktop, Finder, or another app to export PNG"
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        let rect = bounds.insetBy(dx: 0.5, dy: 0.5)
+        let path = NSBezierPath(roundedRect: rect, xRadius: 4, yRadius: 4)
+        NSColor.controlBackgroundColor.setFill()
+        path.fill()
+        NSColor.separatorColor.setStroke()
+        path.stroke()
+
+        let attrs: [NSAttributedString.Key: Any] = [
+            .font: NSFont.systemFont(ofSize: 10, weight: .medium),
+            .foregroundColor: NSColor.labelColor,
+        ]
+        let label = "↗ Drag PNG" as NSString
+        let size = label.size(withAttributes: attrs)
+        label.draw(
+            at: NSPoint(x: (bounds.width - size.width) * 0.5, y: (bounds.height - size.height) * 0.5),
+            withAttributes: attrs
+        )
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        let provider = NSFilePromiseProvider(fileType: UTType.png.identifier, delegate: self)
+        let item = NSDraggingItem(pasteboardWriter: provider)
+        let preview = session.navigatorImage ?? NSImage(size: NSSize(width: 48, height: 48))
+        item.setDraggingFrame(NSRect(x: 0, y: 0, width: 48, height: 48), contents: preview)
+        beginDraggingSession(with: [item], event: event, source: self)
+    }
+
+    func draggingSession(_ session: NSDraggingSession, sourceOperationMaskFor context: NSDraggingContext) -> NSDragOperation {
+        .copy
+    }
+
+    nonisolated func filePromiseProvider(
+        _ filePromiseProvider: NSFilePromiseProvider,
+        fileNameForType fileType: String
+    ) -> String {
+        let base: String
+        if Thread.isMainThread {
+            base = MainActor.assumeIsolated {
+                session.fileURL?.deletingPathExtension().lastPathComponent ?? "Untitled"
+            }
+        } else {
+            base = DispatchQueue.main.sync {
+                MainActor.assumeIsolated {
+                    session.fileURL?.deletingPathExtension().lastPathComponent ?? "Untitled"
+                }
+            }
+        }
+        return "\(base).png"
+    }
+
+    nonisolated func filePromiseProvider(
+        _ filePromiseProvider: NSFilePromiseProvider,
+        writePromiseTo url: URL,
+        completionHandler: @escaping (Error?) -> Void
+    ) {
+        let data: Data?
+        if Thread.isMainThread {
+            data = MainActor.assumeIsolated { session.renderDragOutPNGData() }
+        } else {
+            data = DispatchQueue.main.sync {
+                MainActor.assumeIsolated { session.renderDragOutPNGData() }
+            }
+        }
+
+        if let data {
+            do {
+                try data.write(to: url, options: .atomic)
+                completionHandler(nil)
+            } catch {
+                completionHandler(error)
+            }
+        } else {
+            completionHandler(
+                NSError(
+                    domain: "PaintDropPro",
+                    code: 1,
+                    userInfo: [NSLocalizedDescriptionKey: "Failed to render PNG"]
+                )
+            )
+        }
     }
 }
 

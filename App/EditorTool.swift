@@ -2,6 +2,7 @@ import Foundation
 
 enum EditorTool: String, CaseIterable, Identifiable, Sendable {
     case move
+    case freeTransform
     case hand
     case zoom
     case selectRect
@@ -20,6 +21,7 @@ enum EditorTool: String, CaseIterable, Identifiable, Sendable {
     var title: String {
         switch self {
         case .move: return "Move"
+        case .freeTransform: return "Free Transform"
         case .hand: return "Hand"
         case .zoom: return "Zoom"
         case .selectRect: return "Rectangle Select"
@@ -38,6 +40,7 @@ enum EditorTool: String, CaseIterable, Identifiable, Sendable {
     var symbolName: String {
         switch self {
         case .move: return "arrow.up.and.down.and.arrow.left.and.right"
+        case .freeTransform: return "arrow.up.left.and.arrow.down.right"
         case .hand: return "hand.raised"
         case .zoom: return "magnifyingglass"
         case .selectRect: return "rectangle.dashed"
@@ -56,6 +59,7 @@ enum EditorTool: String, CaseIterable, Identifiable, Sendable {
     var shortcutKey: String {
         switch self {
         case .move: return "V"
+        case .freeTransform: return "T"
         case .hand: return "H"
         case .zoom: return "Z"
         case .selectRect: return "M"
@@ -74,6 +78,7 @@ enum EditorTool: String, CaseIterable, Identifiable, Sendable {
     var hint: String {
         switch self {
         case .move: return "Drag to move active layer"
+        case .freeTransform: return "Drag corners to scale, top handle to rotate, Return to apply, Esc to cancel"
         case .hand: return "Drag to pan canvas (or hold Space)"
         case .zoom: return "Click to zoom in, Option-click to zoom out"
         case .selectRect: return "Drag to select rectangle"

@@ -24,7 +24,15 @@ final class DocumentSession: ObservableObject {
 
     @Published var activeLayerID: UUID
     @Published var activeTool: EditorTool = .brush {
-        didSet { onToolChanged?() }
+        didSet {
+            if oldValue == .freeTransform && activeTool != .freeTransform {
+                cancelFreeTransform()
+            }
+            if activeTool == .freeTransform {
+                beginFreeTransform()
+            }
+            onToolChanged?()
+        }
     }
     @Published var foregroundColor: ColorRGBA = ColorRGBA(r: 0.12, g: 0.42, b: 0.85, a: 1.0)
     @Published var backgroundColor: ColorRGBA = .white
@@ -36,10 +44,25 @@ final class DocumentSession: ObservableObject {
     @Published var brushHardness: Float = 0.8
     @Published var brushOpacity: Float = 1.0
     @Published var brushSpacing: Float = 0.2
+    @Published var brushSmoothing: Float = 0.25
+    @Published var pressureSensitivity: Bool = true
     @Published var fillTolerance: Float = 0.15
     @Published var sampleAllLayers: Bool = true
     @Published var selectionMode: SelectionCombineMode = .replace
     @Published var selectionFeather: Int = 0
+
+    // Interactive Free Transform session
+    struct FreeTransformSession {
+        let layerID: UUID
+        let sourceBounds: IntRect
+        let sourceImage: CGImage
+        var translationX: CGFloat = 0
+        var translationY: CGFloat = 0
+        var scaleX: CGFloat = 1
+        var scaleY: CGFloat = 1
+        var rotationRadians: CGFloat = 0
+    }
+    @Published var freeTransform: FreeTransformSession?
 
     // Selection & viewport state
     @Published var selectionMask: SelectionMask?
@@ -126,7 +149,10 @@ final class DocumentSession: ObservableObject {
             spacing: brushSpacing,
             color: useBackground ? backgroundColor : foregroundColor,
             opacity: brushOpacity,
-            isEraser: activeTool == .eraser
+            isEraser: activeTool == .eraser,
+            smoothing: brushSmoothing,
+            pressureAffectsSize: pressureSensitivity,
+            pressureAffectsOpacity: pressureSensitivity
         )
     }
 
@@ -306,6 +332,74 @@ final class DocumentSession: ObservableObject {
         applyTransform(.crop(rect))
     }
 
+    // MARK: - Free Transform
+
+    func beginFreeTransform() {
+        guard let preview = RasterOperations.extractLayerTransformPreview(
+            layerID: activeLayerID,
+            document: document,
+            pool: tilePool
+        ) else {
+            freeTransform = nil
+            return
+        }
+        freeTransform = FreeTransformSession(
+            layerID: activeLayerID,
+            sourceBounds: preview.bounds,
+            sourceImage: preview.cgImage
+        )
+        compositor.invalidateAll()
+        onCanvasNeedsDisplay?()
+    }
+
+    func commitFreeTransform() {
+        guard let ft = freeTransform else { return }
+        freeTransform = nil
+        if let cmd = RasterOperations.freeTransformLayer(
+            layerID: ft.layerID,
+            sourceBounds: ft.sourceBounds,
+            sourceImage: ft.sourceImage,
+            translationX: ft.translationX,
+            translationY: ft.translationY,
+            scaleX: ft.scaleX,
+            scaleY: ft.scaleY,
+            rotationRadians: ft.rotationRadians,
+            document: document,
+            pool: tilePool
+        ) {
+            execute(cmd)
+        } else {
+            compositor.invalidateAll()
+            onCanvasNeedsDisplay?()
+        }
+        if activeTool == .freeTransform {
+            activeTool = .move
+        }
+    }
+
+    func cancelFreeTransform() {
+        guard freeTransform != nil else { return }
+        freeTransform = nil
+        compositor.invalidateAll()
+        onCanvasNeedsDisplay?()
+        if activeTool == .freeTransform {
+            activeTool = .move
+        }
+    }
+
+    func renderDragOutPNGData() -> Data? {
+        guard let cg = ImageIOBridge.renderFlattenedCGImage(
+            document: document,
+            pool: tilePool,
+            compositor: compositor
+        ) else { return nil }
+        if let rect = selectionMask?.boundingBox(), !rect.isEmpty,
+           let cropped = cg.cropping(to: CGRect(x: rect.x, y: rect.y, width: rect.width, height: rect.height)) {
+            return ImageIOBridge.encodePNGData(cropped)
+        }
+        return ImageIOBridge.encodePNGData(cg)
+    }
+
     // MARK: - Clipboard
 
     func copyToClipboard() {
@@ -351,7 +445,13 @@ final class DocumentSession: ObservableObject {
     func save(to url: URL) throws {
         let ext = url.pathExtension.lowercased()
         if ext == "pdrop" {
-            try PdropDocumentCodec.save(document: document, store: tilePool, to: url)
+            let thumb = ImageIOBridge.renderThumbnailPNGData(
+                document: document,
+                pool: tilePool,
+                compositor: compositor,
+                maxEdge: 512
+            )
+            try PdropDocumentCodec.save(document: document, store: tilePool, to: url, thumbnailPNG: thumb)
         } else if let fmt = ExportImageFormat(rawValue: ext == "jpg" ? "jpeg" : ext) {
             try ImageIOBridge.exportDocument(
                 document: document,
@@ -362,9 +462,16 @@ final class DocumentSession: ObservableObject {
             )
         } else {
             let pdropURL = url.appendingPathExtension("pdrop")
-            try PdropDocumentCodec.save(document: document, store: tilePool, to: pdropURL)
+            let thumb = ImageIOBridge.renderThumbnailPNGData(
+                document: document,
+                pool: tilePool,
+                compositor: compositor,
+                maxEdge: 512
+            )
+            try PdropDocumentCodec.save(document: document, store: tilePool, to: pdropURL, thumbnailPNG: thumb)
             fileURL = pdropURL
             isDirty = false
+            NSDocumentController.shared.noteNewRecentDocumentURL(pdropURL)
             onTitleNeedsUpdate?()
             return
         }

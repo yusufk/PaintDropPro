@@ -1,5 +1,6 @@
 import Foundation
 import Testing
+import ZIPFoundation
 @testable import PaintDropCore
 
 @Suite("Pdrop File Format")
@@ -57,5 +58,23 @@ struct PdropDocumentCodecTests {
         // Pixel-for-pixel exact byte comparison
         #expect(store2.readTileData(bgTileID) == store1.readTileData(t00))
         #expect(store2.readTileData(fgTileID) == store1.readTileData(t11))
+    }
+
+    @Test func saveWritesThumbnailPngEntry() throws {
+        let store = InMemoryTileStorage()
+        let doc = Document(size: PixelSize(width: 256, height: 256))
+        let fakePNG = Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A])
+
+        let tempURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("thumb-\(UUID().uuidString).pdrop")
+        defer { try? FileManager.default.removeItem(at: tempURL) }
+
+        try PdropDocumentCodec.save(document: doc, store: store, to: tempURL, thumbnailPNG: fakePNG)
+
+        let archive = try Archive(url: tempURL, accessMode: .read)
+        let entry = try #require(archive["thumbnail.png"])
+        var extracted = Data()
+        _ = try archive.extract(entry) { extracted.append($0) }
+        #expect(extracted == fakePNG)
     }
 }

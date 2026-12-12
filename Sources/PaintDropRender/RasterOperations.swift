@@ -356,6 +356,147 @@ public enum RasterOperations {
         )
     }
 
+    // MARK: - Free Transform
+
+    public struct LayerTransformPreview {
+        public let bounds: IntRect
+        public let cgImage: CGImage
+    }
+
+    /// Extracts the tight opaque bounding box and CGImage for a raster layer (for interactive Free Transform).
+    public static func extractLayerTransformPreview(
+        layerID: UUID,
+        document: Document,
+        pool: TileTexturePool
+    ) -> LayerTransformPreview? {
+        guard let layer = document.layers.layer(withID: layerID),
+              case .raster(let tileStore) = layer.kind,
+              !tileStore.isEmpty else {
+            return nil
+        }
+
+        let w = document.size.width
+        let h = document.size.height
+        let rgba8 = unpackLayerToRGBA8(tileStore: tileStore, size: document.size, pool: pool)
+
+        var minX = w
+        var minY = h
+        var maxX = -1
+        var maxY = -1
+        for y in 0..<h {
+            let row = y * w
+            for x in 0..<w {
+                if rgba8[(row + x) * 4 + 3] > 0 {
+                    if x < minX { minX = x }
+                    if x > maxX { maxX = x }
+                    if y < minY { minY = y }
+                    if y > maxY { maxY = y }
+                }
+            }
+        }
+        guard maxX >= minX && maxY >= minY else { return nil }
+        let bounds = IntRect(x: minX, y: minY, width: maxX - minX + 1, height: maxY - minY + 1)
+
+        let bw = bounds.width
+        let bh = bounds.height
+        var cropped = [UInt8](repeating: 0, count: bw * bh * 4)
+        for row in 0..<bh {
+            let srcStart = ((bounds.y + row) * w + bounds.x) * 4
+            let dstStart = row * bw * 4
+            cropped[dstStart..<(dstStart + bw * 4)] = rgba8[srcStart..<(srcStart + bw * 4)]
+        }
+
+        let colorSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+        let bitmapInfo = CGBitmapInfo.byteOrder32Big.rawValue | CGImageAlphaInfo.premultipliedLast.rawValue
+        guard let provider = CGDataProvider(data: Data(cropped) as CFData),
+              let cg = CGImage(
+                  width: bw,
+                  height: bh,
+                  bitsPerComponent: 8,
+                  bitsPerPixel: 32,
+                  bytesPerRow: bw * 4,
+                  space: colorSpace,
+                  bitmapInfo: CGBitmapInfo(rawValue: bitmapInfo),
+                  provider: provider,
+                  decode: nil,
+                  shouldInterpolate: true,
+                  intent: .defaultIntent
+              ) else {
+            return nil
+        }
+
+        return LayerTransformPreview(bounds: bounds, cgImage: cg)
+    }
+
+    /// Commits a Free Transform (translation, scale, clockwise screen rotation in radians) on a raster layer.
+    public static func freeTransformLayer(
+        layerID: UUID,
+        sourceBounds: IntRect,
+        sourceImage: CGImage,
+        translationX: CGFloat,
+        translationY: CGFloat,
+        scaleX: CGFloat,
+        scaleY: CGFloat,
+        rotationRadians: CGFloat,
+        document: Document,
+        pool: TileTexturePool
+    ) -> RasterPatchCommand? {
+        guard let layer = document.layers.layer(withID: layerID),
+              case .raster(let tileStore) = layer.kind else {
+            return nil
+        }
+
+        let w = document.size.width
+        let h = document.size.height
+        var dst = [UInt8](repeating: 0, count: w * h * 4)
+        let colorSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+        let bitmapInfo = CGBitmapInfo.byteOrder32Big.rawValue | CGImageAlphaInfo.premultipliedLast.rawValue
+
+        dst.withUnsafeMutableBytes { rawOut in
+            guard let ctx = CGContext(
+                data: rawOut.baseAddress,
+                width: w,
+                height: h,
+                bitsPerComponent: 8,
+                bytesPerRow: w * 4,
+                space: colorSpace,
+                bitmapInfo: bitmapInfo
+            ) else { return }
+
+            ctx.interpolationQuality = .high
+            let cxDoc = CGFloat(sourceBounds.x) + CGFloat(sourceBounds.width) * 0.5 + translationX
+            let cyDoc = CGFloat(sourceBounds.y) + CGFloat(sourceBounds.height) * 0.5 + translationY
+            // Unflipped CGContext has origin at bottom-left, so convert top-left doc Y -> CG Y
+            ctx.translateBy(x: cxDoc, y: CGFloat(h) - cyDoc)
+            ctx.rotate(by: -rotationRadians)
+            ctx.scaleBy(x: scaleX, y: scaleY)
+
+            let drawRect = CGRect(
+                x: -CGFloat(sourceBounds.width) * 0.5,
+                y: -CGFloat(sourceBounds.height) * 0.5,
+                width: CGFloat(sourceBounds.width),
+                height: CGFloat(sourceBounds.height)
+            )
+            ctx.draw(sourceImage, in: drawRect)
+        }
+
+        var allCoords: Set<TileCoord> = Set(tileStore.tiles.keys)
+        for ty in 0..<document.size.tileRows {
+            for tx in 0..<document.size.tileColumns {
+                allCoords.insert(TileCoord(x: tx, y: ty))
+            }
+        }
+        return buildPatchCommand(
+            name: "Free Transform",
+            layerID: layerID,
+            originalStore: tileStore,
+            updatedRGBA8: dst,
+            size: document.size,
+            touchedCoords: allCoords,
+            pool: pool
+        )
+    }
+
     // MARK: - Document Transforms (Crop, Resize, Canvas Size, Rotate, Flip)
 
     public static func transformDocument(

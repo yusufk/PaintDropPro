@@ -7,6 +7,9 @@ public struct BrushSettings: Hashable, Codable, Sendable {
     public var color: ColorRGBA
     public var opacity: Float
     public var isEraser: Bool
+    public var smoothing: Float
+    public var pressureAffectsSize: Bool
+    public var pressureAffectsOpacity: Bool
 
     public init(
         diameter: Float = 32.0,
@@ -14,7 +17,10 @@ public struct BrushSettings: Hashable, Codable, Sendable {
         spacing: Float = 0.25,
         color: ColorRGBA = .black,
         opacity: Float = 1.0,
-        isEraser: Bool = false
+        isEraser: Bool = false,
+        smoothing: Float = 0.25,
+        pressureAffectsSize: Bool = true,
+        pressureAffectsOpacity: Bool = true
     ) {
         self.diameter = max(1.0, diameter)
         self.hardness = max(0.0, min(1.0, hardness))
@@ -22,6 +28,9 @@ public struct BrushSettings: Hashable, Codable, Sendable {
         self.color = color
         self.opacity = max(0.0, min(1.0, opacity))
         self.isEraser = isEraser
+        self.smoothing = max(0.0, min(1.0, smoothing))
+        self.pressureAffectsSize = pressureAffectsSize
+        self.pressureAffectsOpacity = pressureAffectsOpacity
     }
 }
 

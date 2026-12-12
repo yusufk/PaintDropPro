@@ -169,10 +169,11 @@ public final class TileCompositor: @unchecked Sendable {
         pool: TileTexturePool,
         viewport: ViewportTransform,
         renderPassDescriptor: MTLRenderPassDescriptor,
-        commandBuffer: MTLCommandBuffer
+        commandBuffer: MTLCommandBuffer,
+        suppressedLayerID: UUID? = nil
     ) {
         let visibleRange = viewport.visibleTileRange()
-        let visibleLayers = document.layers.flattenedVisibleLayers()
+        let visibleLayers = document.layers.flattenedVisibleLayers().filter { $0.id != suppressedLayerID }
 
         // 1. Update only visible dirty tiles
         if let range = visibleRange {

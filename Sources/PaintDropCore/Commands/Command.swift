@@ -39,10 +39,26 @@ public struct CommandRecord: Hashable, Codable, Sendable {
     public struct BrushDabRecord: Hashable, Codable, Sendable {
         public var x: Float
         public var y: Float
+        public var scale: Float
+        public var opacity: Float
 
-        public init(x: Float, y: Float) {
+        public init(x: Float, y: Float, scale: Float = 1.0, opacity: Float = 1.0) {
             self.x = x
             self.y = y
+            self.scale = scale
+            self.opacity = opacity
+        }
+
+        private enum CodingKeys: String, CodingKey {
+            case x, y, scale, opacity
+        }
+
+        public init(from decoder: Decoder) throws {
+            let container = try decoder.container(keyedBy: CodingKeys.self)
+            self.x = try container.decode(Float.self, forKey: .x)
+            self.y = try container.decode(Float.self, forKey: .y)
+            self.scale = try container.decodeIfPresent(Float.self, forKey: .scale) ?? 1.0
+            self.opacity = try container.decodeIfPresent(Float.self, forKey: .opacity) ?? 1.0
         }
     }
 

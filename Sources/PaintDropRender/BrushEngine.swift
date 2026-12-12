@@ -10,6 +10,28 @@ public final class BrushEngine: @unchecked Sendable {
     private let dabPipeline: MTLRenderPipelineState
     private let erasePipeline: MTLRenderPipelineState
 
+    public struct StrokeSample: Sendable {
+        public var point: SIMD2<Float>
+        public var pressure: Float
+        public var tilt: SIMD2<Float>
+
+        public init(
+            point: SIMD2<Float>,
+            pressure: Float = 1.0,
+            tilt: SIMD2<Float> = .zero
+        ) {
+            self.point = point
+            self.pressure = max(0.05, min(1.0, pressure))
+            self.tilt = tilt
+        }
+    }
+
+    private struct DabSpec {
+        var point: SIMD2<Float>
+        var sizeScale: Float
+        var opacityScale: Float
+    }
+
     private struct DabInstance {
         var centerDoc: SIMD2<Float>
         var radius: Float
@@ -29,6 +51,8 @@ public final class BrushEngine: @unchecked Sendable {
         public let origin: Origin
 
         fileprivate var lastPoint: SIMD2<Float>?
+        fileprivate var lastPressure: Float = 1.0
+        fileprivate var smoothedPoint: SIMD2<Float>?
         fileprivate var residualDistance: Float = 0
         fileprivate var recordedDabs: [CommandRecord.BrushDabRecord] = []
         fileprivate var beforeTiles: [TileCoord: TileID?] = [:]
@@ -156,10 +180,33 @@ public final class BrushEngine: @unchecked Sendable {
         origin: Origin = .user,
         waitForGPU: Bool = false
     ) throws -> (session: StrokeSession, dirtyCoords: [TileCoord]) {
+        try beginStroke(
+            at: StrokeSample(point: docPoint),
+            layerID: layerID,
+            settings: settings,
+            document: &document,
+            pool: pool,
+            origin: origin,
+            waitForGPU: waitForGPU
+        )
+    }
+
+    public func beginStroke(
+        at sample: StrokeSample,
+        layerID: UUID,
+        settings: BrushSettings,
+        document: inout Document,
+        pool: TileTexturePool,
+        origin: Origin = .user,
+        waitForGPU: Bool = false
+    ) throws -> (session: StrokeSession, dirtyCoords: [TileCoord]) {
         let session = StrokeSession(layerID: layerID, settings: settings, origin: origin)
-        session.lastPoint = docPoint
+        session.lastPoint = sample.point
+        session.lastPressure = sample.pressure
+        session.smoothedPoint = sample.point
+        let dab = makeDabSpec(point: sample.point, pressure: sample.pressure, tilt: sample.tilt, settings: settings)
         let dirty = try stampDabs(
-            [docPoint],
+            [dab],
             session: session,
             document: &document,
             pool: pool,
@@ -178,7 +225,7 @@ public final class BrushEngine: @unchecked Sendable {
     ) throws -> [TileCoord] {
         try continueStroke(
             session: session,
-            points: [docPoint],
+            samples: [StrokeSample(point: docPoint)],
             document: &document,
             pool: pool,
             commandBuffer: commandBuffer,
@@ -186,7 +233,6 @@ public final class BrushEngine: @unchecked Sendable {
         )
     }
 
-    /// Batches multiple pointer samples into one GPU pass with midpoint smoothing.
     public func continueStroke(
         session: StrokeSession,
         points rawPoints: [SIMD2<Float>],
@@ -195,30 +241,72 @@ public final class BrushEngine: @unchecked Sendable {
         commandBuffer: MTLCommandBuffer? = nil,
         waitForGPU: Bool = false
     ) throws -> [TileCoord] {
-        guard !rawPoints.isEmpty else { return [] }
-        let step = max(1.0, session.settings.diameter * session.settings.spacing)
-        var dabsToStamp: [SIMD2<Float>] = []
-        dabsToStamp.reserveCapacity(rawPoints.count * 4)
+        try continueStroke(
+            session: session,
+            samples: rawPoints.map { StrokeSample(point: $0) },
+            document: &document,
+            pool: pool,
+            commandBuffer: commandBuffer,
+            waitForGPU: waitForGPU
+        )
+    }
 
-        for docPoint in rawPoints {
+    /// Batches multiple pointer samples into one GPU pass with smoothing and pressure/tilt dynamics.
+    public func continueStroke(
+        session: StrokeSession,
+        samples rawSamples: [StrokeSample],
+        document: inout Document,
+        pool: TileTexturePool,
+        commandBuffer: MTLCommandBuffer? = nil,
+        waitForGPU: Bool = false
+    ) throws -> [TileCoord] {
+        guard !rawSamples.isEmpty else { return [] }
+        let baseStep = max(1.0, session.settings.diameter * session.settings.spacing)
+        let alphaSmooth = 1.0 - max(0, min(0.85, session.settings.smoothing * 0.85))
+        var dabsToStamp: [DabSpec] = []
+        dabsToStamp.reserveCapacity(rawSamples.count * 4)
+
+        for sample in rawSamples {
+            let filteredPoint: SIMD2<Float>
+            if let prevSmooth = session.smoothedPoint, session.settings.smoothing > 0.001 {
+                filteredPoint = prevSmooth + (sample.point - prevSmooth) * alphaSmooth
+            } else {
+                filteredPoint = sample.point
+            }
+            session.smoothedPoint = filteredPoint
+
             guard let prev = session.lastPoint else {
-                session.lastPoint = docPoint
-                dabsToStamp.append(docPoint)
+                session.lastPoint = filteredPoint
+                session.lastPressure = sample.pressure
+                dabsToStamp.append(
+                    makeDabSpec(point: filteredPoint, pressure: sample.pressure, tilt: sample.tilt, settings: session.settings)
+                )
                 continue
             }
 
-            let delta = docPoint - prev
+            let delta = filteredPoint - prev
             let dist = length(delta)
             guard dist > 0.0001 else { continue }
 
             let dir = delta / dist
-            var traveled = step - session.residualDistance
+            let prevP = session.lastPressure
+            var traveled = baseStep - session.residualDistance
             while traveled <= dist {
-                dabsToStamp.append(prev + dir * traveled)
-                traveled += step
+                let t = traveled / dist
+                let interpP = prevP + (sample.pressure - prevP) * t
+                dabsToStamp.append(
+                    makeDabSpec(
+                        point: prev + dir * traveled,
+                        pressure: interpP,
+                        tilt: sample.tilt,
+                        settings: session.settings
+                    )
+                )
+                traveled += baseStep
             }
-            session.residualDistance = dist - (traveled - step)
-            session.lastPoint = docPoint
+            session.residualDistance = dist - (traveled - baseStep)
+            session.lastPoint = filteredPoint
+            session.lastPressure = sample.pressure
         }
 
         guard !dabsToStamp.isEmpty else { return [] }
@@ -245,35 +333,55 @@ public final class BrushEngine: @unchecked Sendable {
 
     // MARK: - Private
 
+    private func makeDabSpec(
+        point: SIMD2<Float>,
+        pressure: Float,
+        tilt: SIMD2<Float>,
+        settings: BrushSettings
+    ) -> DabSpec {
+        let p = max(0.05, min(1.0, pressure))
+        let tiltMag = min(1.0, length(tilt))
+        let tiltScale: Float = 1.0 + tiltMag * 0.2
+        let sizeScale = settings.pressureAffectsSize ? ((0.2 + 0.8 * p) * tiltScale) : 1.0
+        let opacityScale = settings.pressureAffectsOpacity ? (0.15 + 0.85 * p) : 1.0
+        return DabSpec(point: point, sizeScale: sizeScale, opacityScale: opacityScale)
+    }
+
     private func stampDabs(
-        _ points: [SIMD2<Float>],
+        _ dabs: [DabSpec],
         session: StrokeSession,
         document: inout Document,
         pool: TileTexturePool,
         externalCommandBuffer: MTLCommandBuffer? = nil,
         waitForGPU: Bool
     ) throws -> [TileCoord] {
-        guard !points.isEmpty else { return [] }
+        guard !dabs.isEmpty else { return [] }
 
-        let radius = max(0.5, session.settings.diameter * 0.5)
+        let baseRadius = max(0.5, session.settings.diameter * 0.5)
         let ts = Float(TileConstants.tileSize)
         let maxCol = document.size.tileColumns - 1
         let maxRow = document.size.tileRows - 1
 
         // Map each affected tile coordinate to the dabs overlapping it
         var dabsByTile: [TileCoord: [DabInstance]] = [:]
-        let effectiveAlpha = session.settings.isEraser
+        let baseAlpha = session.settings.isEraser
             ? max(0, min(1, session.settings.opacity))
             : max(0, min(1, session.settings.color.a * session.settings.opacity))
-        let colorPremult = SIMD4<Float>(
-            session.settings.color.r * effectiveAlpha,
-            session.settings.color.g * effectiveAlpha,
-            session.settings.color.b * effectiveAlpha,
-            effectiveAlpha
-        )
 
-        for pt in points {
-            session.recordedDabs.append(CommandRecord.BrushDabRecord(x: pt.x, y: pt.y))
+        for dab in dabs {
+            let pt = dab.point
+            let radius = max(0.5, baseRadius * dab.sizeScale)
+            let effectiveAlpha = max(0, min(1, baseAlpha * dab.opacityScale))
+            let colorPremult = SIMD4<Float>(
+                session.settings.color.r * effectiveAlpha,
+                session.settings.color.g * effectiveAlpha,
+                session.settings.color.b * effectiveAlpha,
+                effectiveAlpha
+            )
+
+            session.recordedDabs.append(
+                CommandRecord.BrushDabRecord(x: pt.x, y: pt.y, scale: dab.sizeScale, opacity: dab.opacityScale)
+            )
             let minX = max(0, Int(floor((pt.x - radius) / ts)))
             let maxX = min(maxCol, Int(floor((pt.x + radius) / ts)))
             let minY = max(0, Int(floor((pt.y - radius) / ts)))

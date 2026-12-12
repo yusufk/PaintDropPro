@@ -55,4 +55,61 @@ struct RasterOperationsTests {
         #expect(sampled.r > 0.9)
         #expect(sampled.b < 0.1)
     }
+
+    @Test func freeTransformTranslatesAndUndoes() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else { return }
+        let pool = try TileTexturePool(device: device)
+        let compositor = try TileCompositor(device: device, commandQueue: pool.commandQueue)
+        let brush = try BrushEngine(device: device, commandQueue: pool.commandQueue)
+        let history = History()
+
+        let size = PixelSize(width: 200, height: 200)
+        let bg = Layer(name: "BG", kind: .raster(pool.makeLayerTileStore(size: size, fillColor: .white)))
+        let fg = Layer(name: "FG", kind: .raster(TileStore()))
+        var doc = Document(size: size, layers: LayerTree(nodes: [.layer(bg), .layer(fg)]))
+
+        // Stamp a 20px solid green dot at (40, 40)
+        let (session, _) = try brush.beginStroke(
+            at: SIMD2<Float>(40, 40),
+            layerID: fg.id,
+            settings: BrushSettings(diameter: 20, hardness: 1.0, color: .green, opacity: 1.0),
+            document: &doc,
+            pool: pool,
+            waitForGPU: true
+        )
+        history.recordApplied(brush.endStroke(session: session), store: pool)
+
+        let preview = try #require(
+            RasterOperations.extractLayerTransformPreview(layerID: fg.id, document: doc, pool: pool)
+        )
+        #expect(preview.bounds.width >= 18)
+
+        let cmd = try #require(
+            RasterOperations.freeTransformLayer(
+                layerID: fg.id,
+                sourceBounds: preview.bounds,
+                sourceImage: preview.cgImage,
+                translationX: 80,
+                translationY: 60,
+                scaleX: 1.0,
+                scaleY: 1.0,
+                rotationRadians: 0,
+                document: doc,
+                pool: pool
+            )
+        )
+        try history.execute(cmd, on: &doc, store: pool)
+        compositor.invalidateAll()
+
+        // Dot moved from (40, 40) to (120, 100)
+        let oldSpot = RasterOperations.sampleColor(x: 40, y: 40, document: doc, compositor: compositor, pool: pool)
+        let newSpot = RasterOperations.sampleColor(x: 120, y: 100, document: doc, compositor: compositor, pool: pool)
+        #expect(oldSpot.r > 0.9) // background white
+        #expect(newSpot.g > 0.9 && newSpot.r < 0.1) // moved green dot
+
+        try history.undo(on: &doc, store: pool)
+        compositor.invalidateAll()
+        let restoredSpot = RasterOperations.sampleColor(x: 40, y: 40, document: doc, compositor: compositor, pool: pool)
+        #expect(restoredSpot.g > 0.9 && restoredSpot.r < 0.1)
+    }
 }

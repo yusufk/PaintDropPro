@@ -4,8 +4,9 @@ import PaintDropRender
 import UniformTypeIdentifiers
 
 @MainActor
-final class AppDelegate: NSObject, NSApplicationDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var windowControllers: [EditorWindowController] = []
+    private var recentMenu: NSMenu?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         setupMenus()
@@ -140,6 +141,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let fileMenu = NSMenu(title: "File")
         fileMenu.addItem(withTitle: "New…", action: #selector(newDocument(_:)), keyEquivalent: "n")
         fileMenu.addItem(withTitle: "Open…", action: #selector(openDocument(_:)), keyEquivalent: "o")
+
+        let recentItem = NSMenuItem(title: "Open Recent", action: nil, keyEquivalent: "")
+        let recentSubmenu = NSMenu(title: "Open Recent")
+        recentSubmenu.delegate = self
+        recentItem.submenu = recentSubmenu
+        self.recentMenu = recentSubmenu
+        fileMenu.addItem(recentItem)
+
         fileMenu.addItem(.separator())
         fileMenu.addItem(withTitle: "Save", action: #selector(EditorWindowController.saveDocument(_:)), keyEquivalent: "s")
         let saveAs = NSMenuItem(title: "Save As…", action: #selector(EditorWindowController.saveDocumentAs(_:)), keyEquivalent: "S")
@@ -178,6 +187,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         mainMenu.addItem(imageItem)
         let imageMenu = NSMenu(title: "Image")
         imageMenu.addItem(withTitle: "Crop to Selection", action: #selector(EditorWindowController.cropToSelection(_:)), keyEquivalent: "")
+        imageMenu.addItem(withTitle: "Free Transform", action: #selector(EditorWindowController.startFreeTransform(_:)), keyEquivalent: "t")
         imageMenu.addItem(.separator())
         imageMenu.addItem(withTitle: "Resize Image…", action: #selector(EditorWindowController.showResizeDialog(_:)), keyEquivalent: "")
         imageMenu.addItem(withTitle: "Canvas Size…", action: #selector(EditorWindowController.showCanvasSizeDialog(_:)), keyEquivalent: "")
@@ -231,5 +241,47 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         NSApp.windowsMenu = windowMenu
 
         NSApp.mainMenu = mainMenu
+    }
+
+    // MARK: - Open Recent Menu
+
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        guard menu === recentMenu else { return }
+        menu.removeAllItems()
+        let urls = NSDocumentController.shared.recentDocumentURLs
+        if urls.isEmpty {
+            let empty = NSMenuItem(title: "No Recent Documents", action: nil, keyEquivalent: "")
+            empty.isEnabled = false
+            menu.addItem(empty)
+        } else {
+            for url in urls {
+                let item = NSMenuItem(
+                    title: url.lastPathComponent,
+                    action: #selector(openRecentItem(_:)),
+                    keyEquivalent: ""
+                )
+                item.target = self
+                item.representedObject = url
+                item.toolTip = url.path
+                menu.addItem(item)
+            }
+            menu.addItem(.separator())
+            let clearItem = NSMenuItem(
+                title: "Clear Menu",
+                action: #selector(clearRecentDocuments(_:)),
+                keyEquivalent: ""
+            )
+            clearItem.target = self
+            menu.addItem(clearItem)
+        }
+    }
+
+    @objc private func openRecentItem(_ sender: NSMenuItem) {
+        guard let url = sender.representedObject as? URL else { return }
+        openFiles([url])
+    }
+
+    @objc private func clearRecentDocuments(_ sender: Any?) {
+        NSDocumentController.shared.clearRecentDocuments(nil)
     }
 }

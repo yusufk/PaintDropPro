@@ -233,6 +233,7 @@ final class EditorWindowController: NSWindowController {
     @objc func invertSelectionCanvas(_ sender: Any?) { session.invertSelection() }
 
     @objc func cropToSelection(_ sender: Any?) { session.cropToSelection() }
+    @objc func startFreeTransform(_ sender: Any?) { session.activeTool = .freeTransform }
     @objc func rotate90CW(_ sender: Any?) { session.applyTransform(.rotate90CW) }
     @objc func rotate90CCW(_ sender: Any?) { session.applyTransform(.rotate90CCW) }
     @objc func rotate180(_ sender: Any?) { session.applyTransform(.rotate180) }

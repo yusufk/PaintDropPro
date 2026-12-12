@@ -239,4 +239,38 @@ public enum ImageIOBridge {
             throw ImageIOError.exportFailed(url)
         }
     }
+
+    public static func encodePNGData(_ cgImage: CGImage) -> Data? {
+        let data = NSMutableData()
+        guard let dest = CGImageDestinationCreateWithData(
+            data as CFMutableData,
+            UTType.png.identifier as CFString,
+            1,
+            nil
+        ) else {
+            return nil
+        }
+        CGImageDestinationAddImage(dest, cgImage, nil)
+        guard CGImageDestinationFinalize(dest) else {
+            return nil
+        }
+        return data as Data
+    }
+
+    public static func renderThumbnailPNGData(
+        document: Document,
+        pool: TileTexturePool,
+        compositor: TileCompositor,
+        maxEdge: Int = 512
+    ) -> Data? {
+        guard let cg = renderFlattenedCGImage(
+            document: document,
+            pool: pool,
+            compositor: compositor,
+            maxEdge: maxEdge
+        ) else {
+            return nil
+        }
+        return encodePNGData(cg)
+    }
 }

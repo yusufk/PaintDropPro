@@ -20,14 +20,25 @@ final class CanvasView: MTKView, MTKViewDelegate {
 
     // Tool drag state
     private var activeStroke: BrushEngine.StrokeSession?
-    private var pendingStrokePoints: [SIMD2<Float>] = []
+    private var pendingStrokeSamples: [BrushEngine.StrokeSample] = []
     private var lastHUDUpdateTime: CFTimeInterval = 0
     private var dragStartDoc: SIMD2<Float>?
     private var dragCurrentDoc: SIMD2<Float>?
     private var lassoPoints: [(Float, Float)] = []
     private var polygonPoints: [(Float, Float)] = []
 
-    // Marching ants selection overlay & live brush size ring
+    // Free Transform interactive handle state
+    private enum TransformHandle: Int, CaseIterable {
+        case topLeft, top, topRight, right, bottomRight, bottom, bottomLeft, left, rotate, body
+    }
+    private var activeTransformHandle: TransformHandle?
+    private var transformDragStartDoc: SIMD2<Float>?
+    private var transformInitialSession: DocumentSession.FreeTransformSession?
+
+    // Marching ants, Free Transform preview, and live brush size ring
+    private let transformPreviewLayer = CALayer()
+    private let transformOutlineLayer = CAShapeLayer()
+    private let transformHandlesLayer = CAShapeLayer()
     private let antsLayer = CAShapeLayer()
     private let antsBackLayer = CAShapeLayer()
     private let brushRingBackLayer = CAShapeLayer()
@@ -51,11 +62,14 @@ final class CanvasView: MTKView, MTKViewDelegate {
 
         session.onCanvasNeedsDisplay = { [weak self] in
             self?.refreshSelectionOverlay()
+            self?.refreshFreeTransformOverlay()
             self?.needsDisplay = true
         }
         session.onToolChanged = { [weak self] in
-            self?.window?.invalidateCursorRects(for: self!)
-            self?.updateBrushCursorRing()
+            guard let self else { return }
+            self.window?.invalidateCursorRects(for: self)
+            self.updateBrushCursorRing()
+            self.refreshFreeTransformOverlay()
         }
     }
 
@@ -71,7 +85,7 @@ final class CanvasView: MTKView, MTKViewDelegate {
         switch session.activeTool {
         case .brush, .eraser, .selectRect, .selectEllipse, .lasso, .polygonLasso, .magicWand, .crop:
             return .crosshair
-        case .move:
+        case .move, .freeTransform:
             return Self.symbolCursor("arrow.up.and.down.and.arrow.left.and.right", hotSpot: NSPoint(x: 11, y: 11)) ?? .openHand
         case .zoom:
             return Self.symbolCursor("magnifyingglass", hotSpot: NSPoint(x: 9, y: 9)) ?? .crosshair
@@ -136,15 +150,29 @@ final class CanvasView: MTKView, MTKViewDelegate {
         super.layout()
         antsBackLayer.frame = bounds
         antsLayer.frame = bounds
+        transformOutlineLayer.frame = bounds
+        transformHandlesLayer.frame = bounds
         brushRingBackLayer.frame = bounds
         brushRingLayer.frame = bounds
         refreshSelectionOverlay()
+        refreshFreeTransformOverlay()
         updateBrushCursorRing()
     }
 
-    // MARK: - Marching Ants & Brush Ring Overlays
+    // MARK: - Marching Ants, Free Transform & Brush Ring Overlays
 
     private func setupMarchingAntsOverlay() {
+        transformPreviewLayer.isHidden = true
+        transformPreviewLayer.magnificationFilter = .linear
+
+        transformOutlineLayer.fillColor = nil
+        transformOutlineLayer.strokeColor = NSColor.controlAccentColor.cgColor
+        transformOutlineLayer.lineWidth = 1.5
+
+        transformHandlesLayer.fillColor = NSColor.white.cgColor
+        transformHandlesLayer.strokeColor = NSColor.controlAccentColor.cgColor
+        transformHandlesLayer.lineWidth = 1.5
+
         antsBackLayer.fillColor = nil
         antsBackLayer.strokeColor = NSColor.black.withAlphaComponent(0.85).cgColor
         antsBackLayer.lineWidth = 1.0
@@ -169,10 +197,103 @@ final class CanvasView: MTKView, MTKViewDelegate {
         brushRingLayer.strokeColor = NSColor.white.withAlphaComponent(0.95).cgColor
         brushRingLayer.lineWidth = 1.0
 
+        layer?.addSublayer(transformPreviewLayer)
         layer?.addSublayer(antsBackLayer)
         layer?.addSublayer(antsLayer)
+        layer?.addSublayer(transformOutlineLayer)
+        layer?.addSublayer(transformHandlesLayer)
         layer?.addSublayer(brushRingBackLayer)
         layer?.addSublayer(brushRingLayer)
+    }
+
+    private func freeTransformControlPointsDoc(for ft: DocumentSession.FreeTransformSession) -> [TransformHandle: SIMD2<Float>] {
+        let cx = Float(ft.sourceBounds.x) + Float(ft.sourceBounds.width) * 0.5 + Float(ft.translationX)
+        let cy = Float(ft.sourceBounds.y) + Float(ft.sourceBounds.height) * 0.5 + Float(ft.translationY)
+        let hw = Float(ft.sourceBounds.width) * 0.5 * Float(ft.scaleX)
+        let hh = Float(ft.sourceBounds.height) * 0.5 * Float(ft.scaleY)
+        let cosA = cos(Float(ft.rotationRadians))
+        let sinA = sin(Float(ft.rotationRadians))
+
+        func map(_ lx: Float, _ ly: Float) -> SIMD2<Float> {
+            SIMD2<Float>(cx + lx * cosA - ly * sinA, cy + lx * sinA + ly * cosA)
+        }
+
+        let scale = Float(window?.backingScaleFactor ?? 1.0)
+        let rotOffset = 28.0 * scale / max(session.viewport.zoom, 0.05)
+
+        return [
+            .topLeft: map(-hw, -hh),
+            .top: map(0, -hh),
+            .topRight: map(hw, -hh),
+            .right: map(hw, 0),
+            .bottomRight: map(hw, hh),
+            .bottom: map(0, hh),
+            .bottomLeft: map(-hw, hh),
+            .left: map(-hw, 0),
+            .rotate: map(0, -hh - (hh >= 0 ? rotOffset : -rotOffset)),
+            .body: SIMD2<Float>(cx, cy),
+        ]
+    }
+
+    func refreshFreeTransformOverlay() {
+        guard session.activeTool == .freeTransform, let ft = session.freeTransform else {
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            transformPreviewLayer.isHidden = true
+            transformPreviewLayer.contents = nil
+            transformOutlineLayer.path = nil
+            transformHandlesLayer.path = nil
+            CATransaction.commit()
+            return
+        }
+
+        let ptsDoc = freeTransformControlPointsDoc(for: ft)
+        let cxDoc = Float(ft.sourceBounds.x) + Float(ft.sourceBounds.width) * 0.5 + Float(ft.translationX)
+        let cyDoc = Float(ft.sourceBounds.y) + Float(ft.sourceBounds.height) * 0.5 + Float(ft.translationY)
+        let centerView = viewPoint(fromDoc: SIMD2<Float>(cxDoc, cyDoc))
+        let backingScale = CGFloat(window?.backingScaleFactor ?? 1.0)
+        let viewScale = CGFloat(session.viewport.zoom) / backingScale
+        let unscaledW = CGFloat(ft.sourceBounds.width) * viewScale
+        let unscaledH = CGFloat(ft.sourceBounds.height) * viewScale
+
+        var t3d = CATransform3DIdentity
+        t3d = CATransform3DRotate(t3d, -ft.rotationRadians, 0, 0, 1)
+        t3d = CATransform3DScale(t3d, ft.scaleX, ft.scaleY, 1)
+
+        let outline = CGMutablePath()
+        let tl = viewPoint(fromDoc: ptsDoc[.topLeft]!)
+        let tr = viewPoint(fromDoc: ptsDoc[.topRight]!)
+        let br = viewPoint(fromDoc: ptsDoc[.bottomRight]!)
+        let bl = viewPoint(fromDoc: ptsDoc[.bottomLeft]!)
+        let topMid = viewPoint(fromDoc: ptsDoc[.top]!)
+        let rotPt = viewPoint(fromDoc: ptsDoc[.rotate]!)
+        outline.move(to: tl)
+        outline.addLine(to: tr)
+        outline.addLine(to: br)
+        outline.addLine(to: bl)
+        outline.closeSubpath()
+        outline.move(to: topMid)
+        outline.addLine(to: rotPt)
+
+        let handles = CGMutablePath()
+        let hs: CGFloat = 8
+        for h in [TransformHandle.topLeft, .top, .topRight, .right, .bottomRight, .bottom, .bottomLeft, .left] {
+            let vp = viewPoint(fromDoc: ptsDoc[h]!)
+            handles.addRect(CGRect(x: vp.x - hs * 0.5, y: vp.y - hs * 0.5, width: hs, height: hs))
+        }
+        handles.addEllipse(in: CGRect(x: rotPt.x - 5, y: rotPt.y - 5, width: 10, height: 10))
+
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        transformPreviewLayer.isHidden = false
+        transformPreviewLayer.contents = ft.sourceImage
+        transformPreviewLayer.transform = CATransform3DIdentity
+        transformPreviewLayer.bounds = CGRect(x: 0, y: 0, width: unscaledW, height: unscaledH)
+        transformPreviewLayer.position = centerView
+        transformPreviewLayer.transform = t3d
+        transformOutlineLayer.path = outline
+        transformHandlesLayer.path = handles
+        CATransaction.commit()
     }
 
     private func updateBrushCursorRing() {
@@ -294,12 +415,18 @@ final class CanvasView: MTKView, MTKViewDelegate {
             session.clearSelectionPixels()
             return
         }
-        if event.keyCode == 36 || event.keyCode == 76 { // Return / Enter -> finish polygon lasso
-            finishPolygonLasso()
+        if event.keyCode == 36 || event.keyCode == 76 { // Return / Enter -> commit Free Transform or finish polygon lasso
+            if session.activeTool == .freeTransform && session.freeTransform != nil {
+                session.commitFreeTransform()
+            } else {
+                finishPolygonLasso()
+            }
             return
         }
-        if event.keyCode == 53 { // Escape -> cancel polygon lasso or deselect
-            if !polygonPoints.isEmpty {
+        if event.keyCode == 53 { // Escape -> cancel Free Transform, polygon lasso, or deselect
+            if session.activeTool == .freeTransform && session.freeTransform != nil {
+                session.cancelFreeTransform()
+            } else if !polygonPoints.isEmpty {
                 polygonPoints.removeAll()
                 refreshSelectionOverlay()
             } else {
@@ -451,16 +578,17 @@ final class CanvasView: MTKView, MTKViewDelegate {
 
         case .brush, .eraser:
             let settings = session.currentBrushSettings(useBackground: isRightClick)
+            let sample = strokeSample(from: event, docPoint: docPt)
             do {
                 let (strokeSession, dirty) = try session.brushEngine.beginStroke(
-                    at: docPt,
+                    at: sample,
                     layerID: session.activeLayerID,
                     settings: settings,
                     document: &session.document,
                     pool: session.tilePool
                 )
                 activeStroke = strokeSession
-                pendingStrokePoints.removeAll(keepingCapacity: true)
+                pendingStrokeSamples.removeAll(keepingCapacity: true)
                 if !dirty.isEmpty {
                     session.compositor.invalidate(coords: dirty)
                 }
@@ -468,6 +596,29 @@ final class CanvasView: MTKView, MTKViewDelegate {
             } catch {
                 NSLog("Brush beginStroke failed: \(error)")
             }
+
+        case .freeTransform:
+            if session.freeTransform == nil {
+                session.beginFreeTransform()
+            }
+            guard let ft = session.freeTransform else { break }
+            if event.clickCount >= 2 {
+                session.commitFreeTransform()
+                break
+            }
+            let clickView = convert(event.locationInWindow, from: nil)
+            let ptsDoc = freeTransformControlPointsDoc(for: ft)
+            var hit: TransformHandle?
+            for h in [TransformHandle.rotate, .topLeft, .topRight, .bottomRight, .bottomLeft, .top, .right, .bottom, .left] {
+                let vp = viewPoint(fromDoc: ptsDoc[h]!)
+                if hypot(clickView.x - vp.x, clickView.y - vp.y) <= 10 {
+                    hit = h
+                    break
+                }
+            }
+            activeTransformHandle = hit ?? .body
+            transformDragStartDoc = docPt
+            transformInitialSession = ft
 
         case .eyedropper:
             let sampled = RasterOperations.sampleColor(
@@ -556,7 +707,73 @@ final class CanvasView: MTKView, MTKViewDelegate {
         }
 
         if activeStroke != nil {
-            pendingStrokePoints.append(docPt)
+            pendingStrokeSamples.append(strokeSample(from: event, docPoint: docPt))
+            return
+        }
+
+        if session.activeTool == .freeTransform,
+           let handle = activeTransformHandle,
+           let startDoc = transformDragStartDoc,
+           let initial = transformInitialSession,
+           var ft = session.freeTransform {
+            let delta = docPt - startDoc
+            let shiftHeld = event.modifierFlags.contains(.shift)
+            let cx = Float(initial.sourceBounds.x) + Float(initial.sourceBounds.width) * 0.5 + Float(initial.translationX)
+            let cy = Float(initial.sourceBounds.y) + Float(initial.sourceBounds.height) * 0.5 + Float(initial.translationY)
+
+            switch handle {
+            case .body:
+                ft.translationX = initial.translationX + CGFloat(delta.x)
+                ft.translationY = initial.translationY + CGFloat(delta.y)
+            case .rotate:
+                let startAngle = atan2(startDoc.y - cy, startDoc.x - cx)
+                let curAngle = atan2(docPt.y - cy, docPt.x - cx)
+                var angle = initial.rotationRadians + CGFloat(curAngle - startAngle)
+                if shiftHeld {
+                    let step = CGFloat.pi / 12.0 // 15-degree snap
+                    angle = round(angle / step) * step
+                }
+                ft.rotationRadians = angle
+            default:
+                // Scale in local rotated frame
+                let cosA = cos(Float(-initial.rotationRadians))
+                let sinA = sin(Float(-initial.rotationRadians))
+                let dx = docPt.x - cx
+                let dy = docPt.y - cy
+                let localX = dx * cosA - dy * sinA
+                let localY = dx * sinA + dy * cosA
+                let hw = max(4.0, Float(initial.sourceBounds.width) * 0.5)
+                let hh = max(4.0, Float(initial.sourceBounds.height) * 0.5)
+
+                var sx = initial.scaleX
+                var sy = initial.scaleY
+                switch handle {
+                case .left, .topLeft, .bottomLeft:
+                    sx = max(0.05, CGFloat(-localX / hw))
+                case .right, .topRight, .bottomRight:
+                    sx = max(0.05, CGFloat(localX / hw))
+                default:
+                    break
+                }
+                switch handle {
+                case .top, .topLeft, .topRight:
+                    sy = max(0.05, CGFloat(-localY / hh))
+                case .bottom, .bottomLeft, .bottomRight:
+                    sy = max(0.05, CGFloat(localY / hh))
+                default:
+                    break
+                }
+                if shiftHeld && (handle == .topLeft || handle == .topRight || handle == .bottomLeft || handle == .bottomRight) {
+                    let uniform = max(sx, sy)
+                    sx = uniform
+                    sy = uniform
+                }
+                ft.scaleX = sx
+                ft.scaleY = sy
+            }
+
+            session.freeTransform = ft
+            refreshFreeTransformOverlay()
             return
         }
 
@@ -580,12 +797,12 @@ final class CanvasView: MTKView, MTKViewDelegate {
         }
 
         if let stroke = activeStroke {
-            if !pendingStrokePoints.isEmpty {
-                let pts = pendingStrokePoints
-                pendingStrokePoints.removeAll(keepingCapacity: true)
+            if !pendingStrokeSamples.isEmpty {
+                let samples = pendingStrokeSamples
+                pendingStrokeSamples.removeAll(keepingCapacity: true)
                 if let dirty = try? session.brushEngine.continueStroke(
                     session: stroke,
-                    points: pts,
+                    samples: samples,
                     document: &session.document,
                     pool: session.tilePool
                 ), !dirty.isEmpty {
@@ -596,6 +813,13 @@ final class CanvasView: MTKView, MTKViewDelegate {
             setInteractiveDisplayLoop(false)
             let cmd = session.brushEngine.endStroke(session: stroke)
             session.recordInteractiveCommand(cmd, dirtyCoords: cmd.touchedCoords)
+            return
+        }
+
+        if activeTransformHandle != nil {
+            activeTransformHandle = nil
+            transformDragStartDoc = nil
+            transformInitialSession = nil
             return
         }
 
@@ -718,12 +942,12 @@ final class CanvasView: MTKView, MTKViewDelegate {
         }
 
         // Flush any queued brush points into the same GPU command buffer as compositing + present
-        if let stroke = activeStroke, !pendingStrokePoints.isEmpty {
-            let pts = pendingStrokePoints
-            pendingStrokePoints.removeAll(keepingCapacity: true)
+        if let stroke = activeStroke, !pendingStrokeSamples.isEmpty {
+            let samples = pendingStrokeSamples
+            pendingStrokeSamples.removeAll(keepingCapacity: true)
             if let dirty = try? session.brushEngine.continueStroke(
                 session: stroke,
-                points: pts,
+                samples: samples,
                 document: &session.document,
                 pool: session.tilePool,
                 commandBuffer: commandBuffer
@@ -737,14 +961,24 @@ final class CanvasView: MTKView, MTKViewDelegate {
             pool: session.tilePool,
             viewport: session.viewport,
             renderPassDescriptor: passDescriptor,
-            commandBuffer: commandBuffer
+            commandBuffer: commandBuffer,
+            suppressedLayerID: session.freeTransform?.layerID
         )
 
         commandBuffer.present(drawable)
         commandBuffer.commit()
     }
 
-    // MARK: - Coordinate Conversion
+    // MARK: - Coordinate & Tablet Sampling Conversion
+
+    private func strokeSample(from event: NSEvent, docPoint: SIMD2<Float>) -> BrushEngine.StrokeSample {
+        if event.subtype == .tabletPoint {
+            let pressure = max(0.05, min(1.0, Float(event.pressure)))
+            let tilt = SIMD2<Float>(Float(event.tilt.x), Float(event.tilt.y))
+            return BrushEngine.StrokeSample(point: docPoint, pressure: pressure, tilt: tilt)
+        }
+        return BrushEngine.StrokeSample(point: docPoint, pressure: 1.0, tilt: .zero)
+    }
 
     func backingPoint(from event: NSEvent) -> SIMD2<Float> {
         let local = convert(event.locationInWindow, from: nil)
@@ -785,6 +1019,7 @@ final class CanvasView: MTKView, MTKViewDelegate {
 
     private func notifyViewportChanged() {
         refreshSelectionOverlay()
+        refreshFreeTransformOverlay()
         updateBrushCursorRing()
         needsDisplay = true
         session.onTitleNeedsUpdate?()

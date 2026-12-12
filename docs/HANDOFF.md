@@ -4,8 +4,8 @@ Written 2026-12-10 by JARVIS (Kiro) so another tool can continue without the ori
 
 ## State
 - **M0 (Engine spike)** is complete and all five 4K performance gates passed on the Intel dev Mac (see `docs/BENCHMARKS.md`).
-- **M1 (Core editor)** is implemented: PSP-style window shell (left tool strip, top dynamic options bar, right Materials/Layers/History/Navigator palettes toggleable with Tab, bottom status bar, native document tabs), 13 tools (Move, Hand, Zoom, Rect/Ellipse/Lasso/Polygon/Magic Wand selections with marching ants, Crop, Brush, Eraser, Flood Fill, Eyedropper), all 12 blend modes, PNG/JPEG/TIFF/HEIC + `.pdrop` I/O, clipboard, drag-and-drop, and Image transforms (Crop, Resize, Canvas Size, Rotate, Flip).
-- The next milestone is **M2, Photo tools** (see `docs/ROADMAP.md`).
+- **M1 (Core editor)** is complete: PSP-style window shell (left tool strip, top dynamic options bar, right Materials/Layers/History/Navigator palettes toggleable with Tab, bottom status bar, native document tabs), 14 tools (Move, Free Transform with interactive scale/rotate handles, Hand, Zoom, Rect/Ellipse/Lasso/Polygon/Magic Wand selections with contour marching ants, Crop, Brush/Eraser with smoothing & tablet pressure/tilt, Flood Fill, Eyedropper), all 12 blend modes, PNG/JPEG/TIFF/HEIC + `.pdrop` I/O with `thumbnail.png`, Open Recent menu, clipboard, drag-in & drag-out PNG export, and Image transforms (Crop, Resize, Canvas Size, Rotate, Flip).
+- The next milestone is **M2, Photo tools** (see `docs/ROADMAP.md` and GitHub issues `#5`, `#6`, `#8`, `#10`, `#12`).
 
 ## Why this project exists
 Yusuf Kaka used Jasc Paint Shop Pro in the 1990s and 2000s. Jasc sold it to Corel in 2004 (not Adobe). It is Windows-only. In 2012 he asked on Google+ for a Mac equivalent and has never had a good one. He wants a modern, native Mac app with PSP's simple, fixed screen layout and its mix of raster and vector layers, strong photo correction tools, and a script recorder, plus an AI companion that collaborates on the document.
@@ -53,7 +53,7 @@ XcodeGen keeps the Xcode project out of git conflicts. If it is unavailable, cre
 - Which cloud AI provider, if any, should be offered first in M3.
 
 ## Known gaps
-- `.pdrop` archives currently store deflate-compressed raw `rgba16f` tile files (`tiles/<layerID>/<x>_<y>.tile`) for pixel-for-pixel exactness and sub-3-second 4K save/open. Flattened 16-bit PNG layers and `thumbnail.png` preview generation are deferred to M1.
+- `.pdrop` archives store deflate-compressed raw `rgba16f` tile files (`tiles/<layerID>/<x>_<y>.tile`) plus `thumbnail.png` preview; flattened 16-bit PNG layers inside `.pdrop` remain optional for external viewers.
 - Blend modes (`normal`, `multiply`, `screen`, `overlay`) were verified against exact closed-form W3C/PDF equations in `TileCompositorTests`; side-by-side visual comparison with another editor has not been run manually yet.
 - `PaintDropRenderTests` requires Metal GPU access (`swift test` outside the sandbox); inside a GPU-restricted sandbox, GPU tests skip when `MTLCreateSystemDefaultDevice()` returns `nil`.
 
