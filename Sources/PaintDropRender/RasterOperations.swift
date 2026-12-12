@@ -60,6 +60,8 @@ public enum RasterOperations {
     // MARK: - Flood Fill & Magic Wand
 
     /// 4-connected scanline flood fill on a raster layer, returning a RasterPatchCommand.
+    /// When `sampleAllLayers` is true and `compositor` is provided, tolerance is evaluated against
+    /// the composited document pixels while the fill writes into `layerID`.
     public static func floodFill(
         seedX: Int,
         seedY: Int,
@@ -68,7 +70,9 @@ public enum RasterOperations {
         layerID: UUID,
         selection: SelectionMask?,
         document: Document,
-        pool: TileTexturePool
+        pool: TileTexturePool,
+        compositor: TileCompositor? = nil,
+        sampleAllLayers: Bool = false
     ) -> RasterPatchCommand? {
         let w = document.size.width
         let h = document.size.height
@@ -81,13 +85,19 @@ public enum RasterOperations {
             return nil
         }
 
-        // Unpack layer to RGBA8 buffer for fast scanline flood fill
         var buf = unpackLayerToRGBA8(tileStore: tileStore, size: document.size, pool: pool)
+        let sampleBuf: [UInt8]
+        if sampleAllLayers, let compositor {
+            sampleBuf = unpackCompositedToRGBA8(document: document, compositor: compositor, pool: pool)
+        } else {
+            sampleBuf = buf
+        }
+
         let seedIdx = (seedY * w + seedX) * 4
-        let sr = Int(buf[seedIdx])
-        let sg = Int(buf[seedIdx + 1])
-        let sb = Int(buf[seedIdx + 2])
-        let sa = Int(buf[seedIdx + 3])
+        let sr = Int(sampleBuf[seedIdx])
+        let sg = Int(sampleBuf[seedIdx + 1])
+        let sb = Int(sampleBuf[seedIdx + 2])
+        let sa = Int(sampleBuf[seedIdx + 3])
 
         let fillA = max(0, min(1, fillColor.a))
         let fr = UInt8(max(0, min(255, Int(round(fillColor.r * fillA * 255.0)))))
@@ -96,7 +106,7 @@ public enum RasterOperations {
         let fa = UInt8(max(0, min(255, Int(round(fillA * 255.0)))))
 
         let tolInt = Int(round(max(0, min(1, tolerance)) * 255.0))
-        if abs(sr - Int(fr)) <= 1 && abs(sg - Int(fg)) <= 1 && abs(sb - Int(fb)) <= 1 && abs(sa - Int(fa)) <= 1 {
+        if !sampleAllLayers && abs(sr - Int(fr)) <= 1 && abs(sg - Int(fg)) <= 1 && abs(sb - Int(fb)) <= 1 && abs(sa - Int(fa)) <= 1 {
             return nil
         }
 
@@ -111,10 +121,10 @@ public enum RasterOperations {
             if visited[p] != 0 { return false }
             if hasSelection && selection!.alpha[p] == 0 { return false }
             let idx = p * 4
-            return abs(Int(buf[idx]) - sr) <= tolInt
-                && abs(Int(buf[idx + 1]) - sg) <= tolInt
-                && abs(Int(buf[idx + 2]) - sb) <= tolInt
-                && abs(Int(buf[idx + 3]) - sa) <= tolInt
+            return abs(Int(sampleBuf[idx]) - sr) <= tolInt
+                && abs(Int(sampleBuf[idx + 1]) - sg) <= tolInt
+                && abs(Int(sampleBuf[idx + 2]) - sb) <= tolInt
+                && abs(Int(sampleBuf[idx + 3]) - sa) <= tolInt
         }
 
         var stack: [(Int, Int)] = [(seedX, seedY)]
@@ -172,7 +182,8 @@ public enum RasterOperations {
         )
     }
 
-    /// Contiguous Magic Wand selection based on colour tolerance.
+    /// Contiguous Magic Wand (fuzzy) selection based on colour tolerance.
+    /// Defaults to sampling the composited image when `sampleAllLayers` is true.
     public static func magicWand(
         seedX: Int,
         seedY: Int,
@@ -181,18 +192,25 @@ public enum RasterOperations {
         mode: SelectionCombineMode,
         existing: SelectionMask?,
         document: Document,
-        pool: TileTexturePool
+        pool: TileTexturePool,
+        compositor: TileCompositor? = nil,
+        sampleAllLayers: Bool = true
     ) -> SelectionMask {
         var mask = existing ?? SelectionMask(size: document.size)
         let w = document.size.width
         let h = document.size.height
         guard seedX >= 0, seedX < w, seedY >= 0, seedY < h else { return mask }
-        guard let layer = document.layers.layer(withID: layerID),
-              case .raster(let tileStore) = layer.kind else {
-            return mask
-        }
 
-        let buf = unpackLayerToRGBA8(tileStore: tileStore, size: document.size, pool: pool)
+        let buf: [UInt8]
+        if sampleAllLayers, let compositor {
+            buf = unpackCompositedToRGBA8(document: document, compositor: compositor, pool: pool)
+        } else {
+            guard let layer = document.layers.layer(withID: layerID),
+                  case .raster(let tileStore) = layer.kind else {
+                return mask
+            }
+            buf = unpackLayerToRGBA8(tileStore: tileStore, size: document.size, pool: pool)
+        }
         let seedIdx = (seedY * w + seedX) * 4
         let sr = Int(buf[seedIdx])
         let sg = Int(buf[seedIdx + 1])
@@ -538,6 +556,45 @@ public enum RasterOperations {
     }
 
     // MARK: - Helpers
+
+    private static func unpackCompositedToRGBA8(
+        document: Document,
+        compositor: TileCompositor,
+        pool: TileTexturePool
+    ) -> [UInt8] {
+        compositor.compositeAllTiles(for: document, pool: pool)
+        let w = document.size.width
+        let h = document.size.height
+        let bytesPerRow = w * 4
+        var rgba8 = [UInt8](repeating: 0, count: h * bytesPerRow)
+        let ts = TileConstants.tileSize
+
+        for ty in 0..<document.size.tileRows {
+            let y0 = ty * ts
+            let th = min(ts, h - y0)
+            for tx in 0..<document.size.tileColumns {
+                guard let tileData = compositor.readCachedTileData(at: TileCoord(x: tx, y: ty)) else { continue }
+                let x0 = tx * ts
+                let tw = min(ts, w - x0)
+                tileData.withUnsafeBytes { rawIn in
+                    let src = rawIn.bindMemory(to: UInt16.self)
+                    for row in 0..<th {
+                        let srcRow = row * ts * 4
+                        let dstRow = (y0 + row) * bytesPerRow + x0 * 4
+                        for col in 0..<tw {
+                            let s = srcRow + col * 4
+                            let d = dstRow + col * 4
+                            rgba8[d] = UInt8(max(0, min(255, Int(round(HalfFloat.toFloat(src[s]) * 255.0)))))
+                            rgba8[d + 1] = UInt8(max(0, min(255, Int(round(HalfFloat.toFloat(src[s + 1]) * 255.0)))))
+                            rgba8[d + 2] = UInt8(max(0, min(255, Int(round(HalfFloat.toFloat(src[s + 2]) * 255.0)))))
+                            rgba8[d + 3] = UInt8(max(0, min(255, Int(round(HalfFloat.toFloat(src[s + 3]) * 255.0)))))
+                        }
+                    }
+                }
+            }
+        }
+        return rgba8
+    }
 
     private static func unpackLayerToRGBA8(
         tileStore: TileStore,

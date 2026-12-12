@@ -23,16 +23,21 @@ final class DocumentSession: ObservableObject {
     let hud = CursorHUDState()
 
     @Published var activeLayerID: UUID
-    @Published var activeTool: EditorTool = .brush
+    @Published var activeTool: EditorTool = .brush {
+        didSet { onToolChanged?() }
+    }
     @Published var foregroundColor: ColorRGBA = ColorRGBA(r: 0.12, g: 0.42, b: 0.85, a: 1.0)
     @Published var backgroundColor: ColorRGBA = .white
 
     // Tool options
-    @Published var brushDiameter: Float = 36
+    @Published var brushDiameter: Float = 36 {
+        didSet { onToolChanged?() }
+    }
     @Published var brushHardness: Float = 0.8
     @Published var brushOpacity: Float = 1.0
     @Published var brushSpacing: Float = 0.2
-    @Published var fillTolerance: Float = 0.12
+    @Published var fillTolerance: Float = 0.15
+    @Published var sampleAllLayers: Bool = true
     @Published var selectionMode: SelectionCombineMode = .replace
     @Published var selectionFeather: Int = 0
 
@@ -55,6 +60,7 @@ final class DocumentSession: ObservableObject {
 
     var onCanvasNeedsDisplay: (() -> Void)?
     var onTitleNeedsUpdate: (() -> Void)?
+    var onToolChanged: (() -> Void)?
 
     init(document: Document, tilePool: TileTexturePool, fileURL: URL? = nil) throws {
         self.document = document

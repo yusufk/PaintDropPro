@@ -27,9 +27,14 @@ final class CanvasView: MTKView, MTKViewDelegate {
     private var lassoPoints: [(Float, Float)] = []
     private var polygonPoints: [(Float, Float)] = []
 
-    // Marching ants selection overlay
+    // Marching ants selection overlay & live brush size ring
     private let antsLayer = CAShapeLayer()
     private let antsBackLayer = CAShapeLayer()
+    private let brushRingBackLayer = CAShapeLayer()
+    private let brushRingLayer = CAShapeLayer()
+    private var lastMouseViewPoint: CGPoint?
+    private var cachedContourSegments: [(Int, Int, Int, Int)] = []
+    private var cachedSelectionForContour: SelectionMask?
 
     init(frame: NSRect, session: DocumentSession) {
         self.session = session
@@ -48,6 +53,61 @@ final class CanvasView: MTKView, MTKViewDelegate {
             self?.refreshSelectionOverlay()
             self?.needsDisplay = true
         }
+        session.onToolChanged = { [weak self] in
+            self?.window?.invalidateCursorRects(for: self!)
+            self?.updateBrushCursorRing()
+        }
+    }
+
+    override func resetCursorRects() {
+        super.resetCursorRects()
+        addCursorRect(bounds, cursor: cursorForCurrentTool())
+    }
+
+    private func cursorForCurrentTool() -> NSCursor {
+        if isSpacePressed || session.activeTool == .hand {
+            return isPanning ? .closedHand : .openHand
+        }
+        switch session.activeTool {
+        case .brush, .eraser, .selectRect, .selectEllipse, .lasso, .polygonLasso, .magicWand, .crop:
+            return .crosshair
+        case .move:
+            return Self.symbolCursor("arrow.up.and.down.and.arrow.left.and.right", hotSpot: NSPoint(x: 11, y: 11)) ?? .openHand
+        case .zoom:
+            return Self.symbolCursor("magnifyingglass", hotSpot: NSPoint(x: 9, y: 9)) ?? .crosshair
+        case .eyedropper:
+            return Self.symbolCursor("eyedropper", hotSpot: NSPoint(x: 3, y: 19)) ?? .crosshair
+        case .fill:
+            return Self.symbolCursor("drop.fill", hotSpot: NSPoint(x: 11, y: 18)) ?? .crosshair
+        case .hand:
+            return .openHand
+        }
+    }
+
+    private static func symbolCursor(_ name: String, hotSpot: NSPoint) -> NSCursor? {
+        let cfg = NSImage.SymbolConfiguration(pointSize: 16, weight: .semibold)
+        guard let sym = NSImage(systemSymbolName: name, accessibilityDescription: nil)?.withSymbolConfiguration(cfg) else {
+            return nil
+        }
+        let size = NSSize(width: 22, height: 22)
+        let img = NSImage(size: size, flipped: false) { rect in
+            // Subtle white halo behind dark symbol so cursor is visible on both dark and light backgrounds
+            let shadow = NSShadow()
+            shadow.shadowColor = NSColor.white.withAlphaComponent(0.9)
+            shadow.shadowBlurRadius = 2.0
+            shadow.shadowOffset = .zero
+            shadow.set()
+            NSColor.black.set()
+            let drawRect = NSRect(
+                x: (rect.width - sym.size.width) * 0.5,
+                y: (rect.height - sym.size.height) * 0.5,
+                width: sym.size.width,
+                height: sym.size.height
+            )
+            sym.draw(in: drawRect)
+            return true
+        }
+        return NSCursor(image: img, hotSpot: hotSpot)
     }
 
     @available(*, unavailable)
@@ -76,10 +136,13 @@ final class CanvasView: MTKView, MTKViewDelegate {
         super.layout()
         antsBackLayer.frame = bounds
         antsLayer.frame = bounds
+        brushRingBackLayer.frame = bounds
+        brushRingLayer.frame = bounds
         refreshSelectionOverlay()
+        updateBrushCursorRing()
     }
 
-    // MARK: - Marching Ants Overlay
+    // MARK: - Marching Ants & Brush Ring Overlays
 
     private func setupMarchingAntsOverlay() {
         antsBackLayer.fillColor = nil
@@ -98,8 +161,41 @@ final class CanvasView: MTKView, MTKViewDelegate {
         anim.repeatCount = .infinity
         antsLayer.add(anim, forKey: "marchingAnts")
 
+        brushRingBackLayer.fillColor = nil
+        brushRingBackLayer.strokeColor = NSColor.black.withAlphaComponent(0.75).cgColor
+        brushRingBackLayer.lineWidth = 2.0
+
+        brushRingLayer.fillColor = nil
+        brushRingLayer.strokeColor = NSColor.white.withAlphaComponent(0.95).cgColor
+        brushRingLayer.lineWidth = 1.0
+
         layer?.addSublayer(antsBackLayer)
         layer?.addSublayer(antsLayer)
+        layer?.addSublayer(brushRingBackLayer)
+        layer?.addSublayer(brushRingLayer)
+    }
+
+    private func updateBrushCursorRing() {
+        let isBrushTool = (session.activeTool == .brush || session.activeTool == .eraser) && !isSpacePressed
+        guard isBrushTool, let pt = lastMouseViewPoint else {
+            brushRingBackLayer.path = nil
+            brushRingLayer.path = nil
+            return
+        }
+        let scale = CGFloat(window?.backingScaleFactor ?? 1.0)
+        let viewDiameter = max(4.0, CGFloat(session.brushDiameter * session.viewport.zoom) / scale)
+        let rect = CGRect(
+            x: pt.x - viewDiameter * 0.5,
+            y: pt.y - viewDiameter * 0.5,
+            width: viewDiameter,
+            height: viewDiameter
+        )
+        let circle = CGPath(ellipseIn: rect, transform: nil)
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        brushRingBackLayer.path = circle
+        brushRingLayer.path = circle
+        CATransaction.commit()
     }
 
     func refreshSelectionOverlay() {
@@ -117,14 +213,27 @@ final class CanvasView: MTKView, MTKViewDelegate {
             addPolygon(lassoPoints, closed: false, to: path)
         } else if !polygonPoints.isEmpty {
             addPolygon(polygonPoints, closed: false, to: path)
-        } else if let box = session.selectionMask?.boundingBox(), !box.isEmpty {
-            let p0 = SIMD2<Float>(Float(box.x), Float(box.y))
-            let p1 = SIMD2<Float>(Float(box.maxX), Float(box.maxY))
-            path.addRect(viewRect(fromDoc: p0, toDoc: p1))
+        } else if let mask = session.selectionMask {
+            if cachedSelectionForContour != mask {
+                cachedSelectionForContour = mask
+                cachedContourSegments = mask.contourSegments(maxGridDimension: 512)
+            }
+            for (x0, y0, x1, y1) in cachedContourSegments {
+                let p0 = viewPoint(fromDoc: SIMD2<Float>(Float(x0), Float(y0)))
+                let p1 = viewPoint(fromDoc: SIMD2<Float>(Float(x1), Float(y1)))
+                path.move(to: p0)
+                path.addLine(to: p1)
+            }
+        } else {
+            cachedSelectionForContour = nil
+            cachedContourSegments = []
         }
 
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
         antsBackLayer.path = path
         antsLayer.path = path
+        CATransaction.commit()
     }
 
     private func addPolygon(_ pts: [(Float, Float)], closed: Bool, to path: CGMutablePath) {
@@ -246,10 +355,14 @@ final class CanvasView: MTKView, MTKViewDelegate {
     // MARK: - Mouse & Trackpad Input
 
     override func mouseMoved(with event: NSEvent) {
+        lastMouseViewPoint = convert(event.locationInWindow, from: nil)
+        updateBrushCursorRing()
         updateCursorHUD(documentPoint(from: event), force: false)
     }
 
     override func mouseExited(with event: NSEvent) {
+        lastMouseViewPoint = nil
+        updateBrushCursorRing()
         session.hud.cursorDocPoint = nil
     }
 
@@ -380,7 +493,9 @@ final class CanvasView: MTKView, MTKViewDelegate {
                 layerID: session.activeLayerID,
                 selection: session.selectionMask,
                 document: session.document,
-                pool: session.tilePool
+                pool: session.tilePool,
+                compositor: session.compositor,
+                sampleAllLayers: session.sampleAllLayers
             ) {
                 session.execute(cmd)
             }
@@ -394,7 +509,9 @@ final class CanvasView: MTKView, MTKViewDelegate {
                 mode: session.selectionMode,
                 existing: session.selectionMask,
                 document: session.document,
-                pool: session.tilePool
+                pool: session.tilePool,
+                compositor: session.compositor,
+                sampleAllLayers: session.sampleAllLayers
             )
             session.selectionMask = mask.isEmpty ? nil : mask
             refreshSelectionOverlay()
@@ -422,6 +539,8 @@ final class CanvasView: MTKView, MTKViewDelegate {
     }
 
     private func handlePointerDragged(event: NSEvent) {
+        lastMouseViewPoint = convert(event.locationInWindow, from: nil)
+        updateBrushCursorRing()
         let docPt = documentPoint(from: event)
         updateCursorHUD(docPt, force: false)
 
@@ -666,6 +785,7 @@ final class CanvasView: MTKView, MTKViewDelegate {
 
     private func notifyViewportChanged() {
         refreshSelectionOverlay()
+        updateBrushCursorRing()
         needsDisplay = true
         session.onTitleNeedsUpdate?()
     }

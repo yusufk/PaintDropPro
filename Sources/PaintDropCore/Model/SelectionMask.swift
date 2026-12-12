@@ -251,4 +251,80 @@ public struct SelectionMask: Hashable, Sendable {
         guard maxX >= minX && maxY >= minY else { return nil }
         return IntRect(x: minX, y: minY, width: maxX - minX + 1, height: maxY - minY + 1)
     }
+
+    /// Extracts merged horizontal and vertical boundary segments `(x0, y0, x1, y1)` in document pixel coordinates
+    /// for rendering true shape-hugging marching ants around any selection (ellipse, lasso, magic wand, etc.).
+    /// Automatically subsamples large canvases so rendering stays fast at 4K+.
+    public func contourSegments(maxGridDimension: Int = 512) -> [(Int, Int, Int, Int)] {
+        let w = size.width
+        let h = size.height
+        let step = max(1, max(w, h) / maxGridDimension)
+        let gw = (w + step - 1) / step
+        let gh = (h + step - 1) / step
+
+        var grid = [Bool](repeating: false, count: gw * gh)
+        var anySelected = false
+        for gy in 0..<gh {
+            let sy = min(h - 1, gy * step + step / 2)
+            let srcRow = sy * w
+            let dstRow = gy * gw
+            for gx in 0..<gw {
+                let sx = min(w - 1, gx * step + step / 2)
+                if alpha[srcRow + sx] >= 128 {
+                    grid[dstRow + gx] = true
+                    anySelected = true
+                }
+            }
+        }
+        guard anySelected else { return [] }
+
+        @inline(__always)
+        func inside(_ gx: Int, _ gy: Int) -> Bool {
+            guard gx >= 0, gx < gw, gy >= 0, gy < gh else { return false }
+            return grid[gy * gw + gx]
+        }
+
+        var segments: [(Int, Int, Int, Int)] = []
+        segments.reserveCapacity(1024)
+
+        // Horizontal boundary edges (merge contiguous runs)
+        for gy in 0...gh {
+            var runStart: Int? = nil
+            for gx in 0..<gw {
+                let isEdge = inside(gx, gy) != inside(gx, gy - 1)
+                if isEdge {
+                    if runStart == nil { runStart = gx }
+                } else if let start = runStart {
+                    let y = min(h, gy * step)
+                    segments.append((min(w, start * step), y, min(w, gx * step), y))
+                    runStart = nil
+                }
+            }
+            if let start = runStart {
+                let y = min(h, gy * step)
+                segments.append((min(w, start * step), y, min(w, gw * step), y))
+            }
+        }
+
+        // Vertical boundary edges (merge contiguous runs)
+        for gx in 0...gw {
+            var runStart: Int? = nil
+            for gy in 0..<gh {
+                let isEdge = inside(gx, gy) != inside(gx - 1, gy)
+                if isEdge {
+                    if runStart == nil { runStart = gy }
+                } else if let start = runStart {
+                    let x = min(w, gx * step)
+                    segments.append((x, min(h, start * step), x, min(h, gy * step)))
+                    runStart = nil
+                }
+            }
+            if let start = runStart {
+                let x = min(w, gx * step)
+                segments.append((x, min(h, start * step), x, min(h, gh * step)))
+            }
+        }
+
+        return segments
+    }
 }

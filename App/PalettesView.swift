@@ -92,6 +92,8 @@ struct ToolOptionsBarView: View {
                         .monospacedDigit()
                         .frame(width: 38, alignment: .trailing)
                 }
+                Toggle("Sample All Layers", isOn: $session.sampleAllLayers)
+                    .toggleStyle(.checkbox)
                 if session.activeTool == .magicWand {
                     selectionModePicker
                 }
@@ -162,6 +164,7 @@ struct RightPalettesView: View {
     @State private var showLayers = true
     @State private var showHistory = true
     @State private var showNavigator = true
+    @State private var editingBackground = false
 
     private let quickSwatches: [ColorRGBA] = [
         .black, .white,
@@ -206,60 +209,88 @@ struct RightPalettesView: View {
         .background(.windowBackground)
     }
 
-    // MARK: Materials
+    // MARK: Materials (PSP Rainbow Wheel + FG/BG Swatches)
+
+    private var activeColorBinding: Binding<ColorRGBA> {
+        Binding(
+            get: { editingBackground ? session.backgroundColor : session.foregroundColor },
+            set: { newVal in
+                if editingBackground {
+                    session.backgroundColor = newVal
+                } else {
+                    session.foregroundColor = newVal
+                }
+            }
+        )
+    }
 
     private var materialsContent: some View {
         VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 12) {
-                // Classic PSP overlapping FG / BG swatches
+            // Classic PSP Rainbow Hue Ring + SV Square
+            PSPColorWheelView(color: activeColorBinding)
+                .frame(width: 176, height: 176)
+                .frame(maxWidth: .infinity)
+
+            HStack(spacing: 10) {
+                // Classic PSP overlapping FG / BG swatches (click either to edit on wheel)
                 ZStack(alignment: .topLeading) {
                     RoundedRectangle(cornerRadius: 4)
                         .fill(session.backgroundColor.swiftUIColor)
-                        .overlay(RoundedRectangle(cornerRadius: 4).stroke(Color.primary.opacity(0.35), lineWidth: 1))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 4)
+                                .stroke(editingBackground ? Color.accentColor : Color.primary.opacity(0.4), lineWidth: editingBackground ? 2 : 1)
+                        )
                         .frame(width: 28, height: 28)
                         .offset(x: 16, y: 14)
+                        .onTapGesture { editingBackground = true }
+                        .help("Click to edit Background colour")
                         .accessibilityLabel("Background colour swatch")
 
                     RoundedRectangle(cornerRadius: 4)
                         .fill(session.foregroundColor.swiftUIColor)
-                        .overlay(RoundedRectangle(cornerRadius: 4).stroke(Color.primary.opacity(0.5), lineWidth: 1))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 4)
+                                .stroke(!editingBackground ? Color.accentColor : Color.primary.opacity(0.4), lineWidth: !editingBackground ? 2 : 1)
+                        )
                         .frame(width: 28, height: 28)
+                        .onTapGesture { editingBackground = false }
+                        .help("Click to edit Foreground colour")
                         .accessibilityLabel("Foreground colour swatch")
                 }
                 .frame(width: 48, height: 44)
 
                 VStack(alignment: .leading, spacing: 4) {
-                    ColorPicker(
-                        "Foreground",
-                        selection: Binding(
-                            get: { session.foregroundColor.swiftUIColor },
-                            set: { session.foregroundColor = ColorRGBA.fromSwiftUIColor($0) }
-                        ),
-                        supportsOpacity: true
-                    )
-                    ColorPicker(
-                        "Background",
-                        selection: Binding(
-                            get: { session.backgroundColor.swiftUIColor },
-                            set: { session.backgroundColor = ColorRGBA.fromSwiftUIColor($0) }
-                        ),
-                        supportsOpacity: true
-                    )
-                }
-                .font(.system(size: 11))
-            }
+                    HStack(spacing: 6) {
+                        Text(editingBackground ? "BG" : "FG")
+                            .font(.system(size: 10, weight: .bold))
+                            .foregroundStyle(.secondary)
+                        Text(activeColorBinding.wrappedValue.hexString)
+                            .font(.system(size: 11, design: .monospaced))
+                        Spacer()
+                        ColorPicker(
+                            "",
+                            selection: Binding(
+                                get: { activeColorBinding.wrappedValue.swiftUIColor },
+                                set: { activeColorBinding.wrappedValue = ColorRGBA.fromSwiftUIColor($0) }
+                            ),
+                            supportsOpacity: true
+                        )
+                        .labelsHidden()
+                        .help("Open macOS Colour Panel")
+                    }
 
-            HStack(spacing: 6) {
-                Button("Swap (X)") { session.swapColors() }
-                Button("Reset (D)") { session.resetColors() }
-                Spacer()
+                    HStack(spacing: 6) {
+                        Button("Swap (X)") { session.swapColors() }
+                        Button("Reset (D)") { session.resetColors() }
+                    }
+                    .font(.system(size: 10))
+                }
             }
-            .font(.system(size: 11))
 
             HStack(spacing: 5) {
                 ForEach(Array(quickSwatches.enumerated()), id: \.offset) { _, swatch in
                     Button {
-                        session.foregroundColor = swatch
+                        activeColorBinding.wrappedValue = swatch
                     } label: {
                         RoundedRectangle(cornerRadius: 3)
                             .fill(swatch.swiftUIColor)
@@ -527,5 +558,168 @@ struct StatusBarView: View {
         .padding(.horizontal, 12)
         .frame(height: 24)
         .background(.windowBackground)
+    }
+}
+
+// MARK: - Interactive PSP-Style Rainbow Colour Wheel (Hue Ring + SV Square)
+
+struct PSPColorWheelView: View {
+    @Binding var color: ColorRGBA
+    @State private var hue: Double = 0.6
+    @State private var saturation: Double = 0.85
+    @State private var brightness: Double = 0.85
+    @State private var dragTarget: DragTarget?
+
+    private enum DragTarget {
+        case ring
+        case square
+    }
+
+    private let ringThickness: CGFloat = 18
+
+    var body: some View {
+        GeometryReader { geo in
+            let size = min(geo.size.width, geo.size.height)
+            let center = CGPoint(x: size * 0.5, y: size * 0.5)
+            let outerRadius = size * 0.5
+            let innerRadius = outerRadius - ringThickness
+            let squareSide = floor(innerRadius * sqrt(2.0) - 8)
+            let squareOrigin = CGPoint(
+                x: center.x - squareSide * 0.5,
+                y: center.y - squareSide * 0.5
+            )
+
+            ZStack {
+                // Rainbow Hue Ring
+                Circle()
+                    .strokeBorder(
+                        AngularGradient(
+                            gradient: Gradient(colors: [
+                                Color(hue: 0.0, saturation: 1, brightness: 1),
+                                Color(hue: 1.0 / 6.0, saturation: 1, brightness: 1),
+                                Color(hue: 2.0 / 6.0, saturation: 1, brightness: 1),
+                                Color(hue: 3.0 / 6.0, saturation: 1, brightness: 1),
+                                Color(hue: 4.0 / 6.0, saturation: 1, brightness: 1),
+                                Color(hue: 5.0 / 6.0, saturation: 1, brightness: 1),
+                                Color(hue: 1.0, saturation: 1, brightness: 1),
+                            ]),
+                            center: .center
+                        ),
+                        lineWidth: ringThickness
+                    )
+                    .frame(width: size, height: size)
+
+                // Hue puck on ring
+                let hueAngle = hue * 2.0 * .pi
+                let midRadius = outerRadius - ringThickness * 0.5
+                Circle()
+                    .stroke(Color.white, lineWidth: 2)
+                    .background(Circle().fill(Color(hue: hue, saturation: 1, brightness: 1)))
+                    .shadow(radius: 1.5)
+                    .frame(width: 13, height: 13)
+                    .position(
+                        x: center.x + CGFloat(cos(hueAngle)) * midRadius,
+                        y: center.y + CGFloat(sin(hueAngle)) * midRadius
+                    )
+
+                // Inner Saturation/Brightness Square
+                ZStack {
+                    LinearGradient(
+                        colors: [.white, Color(hue: hue, saturation: 1, brightness: 1)],
+                        startPoint: .leading,
+                        endPoint: .trailing
+                    )
+                    LinearGradient(
+                        colors: [.clear, .black],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    )
+                }
+                .frame(width: squareSide, height: squareSide)
+                .clipShape(RoundedRectangle(cornerRadius: 3))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 3)
+                        .stroke(Color.primary.opacity(0.25), lineWidth: 1)
+                )
+
+                // SV puck
+                Circle()
+                    .stroke(Color.white, lineWidth: 2)
+                    .overlay(Circle().stroke(Color.black.opacity(0.6), lineWidth: 0.75))
+                    .frame(width: 11, height: 11)
+                    .position(
+                        x: squareOrigin.x + CGFloat(saturation) * squareSide,
+                        y: squareOrigin.y + CGFloat(1.0 - brightness) * squareSide
+                    )
+            }
+            .contentShape(Rectangle())
+            .gesture(
+                DragGesture(minimumDistance: 0)
+                    .onChanged { value in
+                        let loc = value.location
+                        if dragTarget == nil {
+                            let dx = loc.x - center.x
+                            let dy = loc.y - center.y
+                            let dist = sqrt(dx * dx + dy * dy)
+                            dragTarget = dist >= innerRadius - 2 ? .ring : .square
+                        }
+                        if dragTarget == .ring {
+                            var angle = atan2(loc.y - center.y, loc.x - center.x)
+                            if angle < 0 { angle += 2.0 * .pi }
+                            hue = Double(angle / (2.0 * .pi))
+                            pushHSBToColor()
+                        } else {
+                            let s = (loc.x - squareOrigin.x) / max(1, squareSide)
+                            let b = 1.0 - (loc.y - squareOrigin.y) / max(1, squareSide)
+                            saturation = max(0, min(1, Double(s)))
+                            brightness = max(0, min(1, Double(b)))
+                            pushHSBToColor()
+                        }
+                    }
+                    .onEnded { _ in
+                        dragTarget = nil
+                    }
+            )
+            .onAppear { syncFromColor(color) }
+            .onChange(of: color) { _, newColor in
+                if dragTarget == nil {
+                    syncFromColor(newColor)
+                }
+            }
+        }
+    }
+
+    private func pushHSBToColor() {
+        let ns = NSColor(hue: hue, saturation: saturation, brightness: brightness, alpha: CGFloat(color.a))
+            .usingColorSpace(.sRGB) ?? .black
+        color = ColorRGBA(
+            r: Float(ns.redComponent),
+            g: Float(ns.greenComponent),
+            b: Float(ns.blueComponent),
+            a: color.a
+        )
+    }
+
+    private func syncFromColor(_ c: ColorRGBA) {
+        let ns = NSColor(srgbRed: CGFloat(c.r), green: CGFloat(c.g), blue: CGFloat(c.b), alpha: CGFloat(c.a))
+        var h: CGFloat = 0
+        var s: CGFloat = 0
+        var b: CGFloat = 0
+        var a: CGFloat = 0
+        ns.getHue(&h, saturation: &s, brightness: &b, alpha: &a)
+        if s > 0.001 && b > 0.001 {
+            hue = Double(h)
+        }
+        saturation = Double(s)
+        brightness = Double(b)
+    }
+}
+
+private extension ColorRGBA {
+    var hexString: String {
+        let ri = max(0, min(255, Int(round(r * 255))))
+        let gi = max(0, min(255, Int(round(g * 255))))
+        let bi = max(0, min(255, Int(round(b * 255))))
+        return String(format: "#%02X%02X%02X", ri, gi, bi)
     }
 }

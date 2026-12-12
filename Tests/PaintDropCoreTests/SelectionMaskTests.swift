@@ -35,5 +35,11 @@ struct SelectionMaskTests {
         // Feather softens edges
         mask.feather(radius: 2)
         #expect(mask.value(x: 20, y: 15) > 0)
+
+        // Contour segments produce merged boundary edges for a rect
+        var rectMask = SelectionMask(size: PixelSize(width: 64, height: 64))
+        rectMask.selectRect(IntRect(x: 10, y: 10, width: 20, height: 20), mode: .replace)
+        let segs = rectMask.contourSegments()
+        #expect(segs.count == 4) // 2 horizontal + 2 vertical merged edges
     }
 }
